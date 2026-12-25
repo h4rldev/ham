@@ -5,8 +5,8 @@
     nixpkgs.url = "github:nixos/nixpkgs?ref=nixos-unstable";
     htils.url = "github:h4rldev/htils";
     cheese.url = "git+https://codeberg.org/h4rl/cheese";
-    bread.follows = "cheese/bread";
-    butter.follows = "cheese/butter";
+    bread.url = "git+https://codeberg.org/h4rl/bread";
+    butter.url = "git+https://codeberg.org/h4rl/butter";
     conjure.url = "git+https://codeberg.org/h4rl/conjure";
   };
 
