@@ -1,0 +1,20 @@
+#ifndef HAM_H
+#define HAM_H
+
+/**
+ * @file ham.h
+ * @brief Umbrella header for the ham audio decoding and playback library.
+ */
+
+/***********************************/
+
+#include <ham/decode.h>
+#include <ham/error.h>
+#include <ham/output.h>
+#include <ham/player.h>
+#include <ham/source.h>
+#include <ham/types.h>
+
+/***********************************/
+
+#endif // !HAM_H

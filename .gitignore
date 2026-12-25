@@ -1,0 +1,25 @@
+.direnv
+.cache
+.conjure
+.wrangler
+compile_commands.json
+result
+doc
+
+lib
+bin
+
+# ham test symlinks
+/decode
+/output
+/player
+/source
+/wiring
+
+# butter app binaries
+/ham-butter-wayland
+/ham-butter-x11
+
+# music library (only the guide is tracked)
+/music/*
+!/music/README.md

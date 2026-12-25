@@ -1,0 +1,182 @@
+#ifndef EXAMPLES_APPS_PLAYER_H
+#define EXAMPLES_APPS_PLAYER_H
+
+/***********************************/
+
+#include <cheese.h>
+#include <ham.h>
+#include <htils/string.h>
+
+#include "../animations.h"
+
+/***********************************/
+
+/** @brief How many audio files the player can list. */
+#define PLAYER_TRACK_MAX 128
+
+//
+//
+//
+
+/** @brief Named styles for the player app, refreshed once per frame. */
+typedef struct {
+  cheese_style_t page;             /**< Window background. */
+  cheese_style_t surface;          /**< Right-hand panel surface. */
+  cheese_style_t dialog;           /**< Now-playing detail panel surface. */
+  cheese_style_t header;           /**< Queue header measurement style. */
+  cheese_style_t small;            /**< 13 px metadata text. */
+  cheese_style_t value;            /**< 15 px values and controls. */
+  cheese_style_t value_rtl;        /**< 15 px value in RTL reading order. */
+  cheese_style_t lyric;            /**< 20 px lyric line. */
+  cheese_style_t lyric_rtl;        /**< 20 px lyric line in RTL order. */
+  cheese_style_t detail_title;     /**< 22 px detail title. */
+  cheese_style_t detail_title_rtl; /**< 22 px detail title in RTL order. */
+  cheese_style_t title;            /**< 24 px main title. */
+  cheese_style_t title_rtl;        /**< 24 px main title in RTL order. */
+  cheese_style_t body;             /**< 16 px lyrics placeholder. */
+  cheese_style_t detail_body;      /**< 14 px detail body. */
+  cheese_style_t detail_body_rtl;  /**< 14 px detail body in RTL order. */
+  cheese_style_t underline; /**< Underline decoration for the current lyric. */
+  cheese_style_t progress;  /**< Seek bar skin. */
+  cheese_style_t scrollbar; /**< Queue scrollbar skin. */
+  cheese_style_t queue_current; /**< Playing queue row fill. */
+  cheese_style_t queue_hover;   /**< Hovered queue row fill. */
+  cheese_style_t tip;           /**< Tooltip surface class. */
+  cheese_style_t scrim;         /**< Detail modal scrim class. */
+  cheese_style_t tabs;          /**< Tab bar class. */
+  cheese_style_t queue_list;    /**< Queue list class. */
+  cheese_style_t queue_head;    /**< Queue header divider class. */
+} example_player_styles_t;
+
+//
+//
+//
+
+/**
+ * @brief One audio file discovered in the player's music directory.
+ */
+typedef struct {
+  const string *title;  /**< File stem shown in the UI. */
+  const string *path;   /**< Path passed to @ref ham_source_init_path. */
+  const cstr *codec;    /**< Codec name reported by ham. */
+  u32 sample_rate;      /**< Native sample rate in Hz. */
+  u32 channels;         /**< Native channel count. */
+  f64 duration;         /**< Duration in seconds, or zero when unknown. */
+  b32 has_duration;     /**< True when @c duration is meaningful. */
+  u32 seed;             /**< Seed for the generated cover art. */
+} player_track_t;
+
+//
+//
+//
+
+/**
+ * @brief Caller-owned state of the player example app.
+ * @details Scans `music/` for audio files, probes them with ham's decoder, and
+ * plays the selected file through @ref ham_player_t and its PipeWire output.
+ * The playing track is held in `player/track`, while the queue is a mutable
+ * array of track ids, so reordering the queue never changes which track plays.
+ */
+typedef struct {
+  arena_t *persistent;           /**< Arena that owns strings and the player. */
+  cheese_state_store_t *store;   /**< The frame's value store. */
+  cheese_font_t *font;           /**< The window font. */
+  cheese_state_t *track;         /**< `player/track`, the track id. */
+  cheese_state_t *position;      /**< `player/position`, seconds elapsed. */
+  cheese_state_t *playing;       /**< `player/playing`, the transport latch. */
+  cheese_state_t *queue_scroll;  /**< `player/queue/scroll`, queue offset. */
+  cheese_state_t *tab;           /**< `player/tab`, the selected panel. */
+  cheese_anim_state_t anims;     /**< Transport hover channels. */
+  cheese_anim_marquee_t marquee; /**< The now-playing title scroller. */
+  cheese_texture_t art;          /**< The current track's cover. */
+  u32 art_track;                 /**< The track id the cover belongs to. */
+  b32 art_ready;                 /**< A cover has been uploaded. */
+  f32 disc_angle;                /**< The vinyl's rotation, radians. */
+  u32 marquee_track;             /**< The track the marquee was reset for. */
+  player_track_t tracks[PLAYER_TRACK_MAX]; /**< Scanned tracks. */
+  u32 track_count;               /**< Number of scanned tracks. */
+  ham_player_t *player;          /**< Player created lazily on first play. */
+  u32 opened_track;              /**< Track id currently open in the player. */
+  b32 has_opened;                /**< A track is open in the player. */
+  b32 ended_handled;             /**< The current track's end was handled. */
+  b32 seeking;                   /**< The seek slider is being dragged. */
+  const cstr *error;             /**< Last player error, or null. */
+  u32 queue[PLAYER_TRACK_MAX];   /**< Track ids, in play order. */
+  u32 queue_count;               /**< Number of ids in the queue. */
+  cheese_drag_reorder_t reorder; /**< The queue's drag-to-reorder state. */
+  cheese_table_t queue_header;   /**< The playlist header's press state. */
+  f32 queue_col_x[4];            /**< Playlist column offsets, 0 .. width. */
+  f32 queue_widths[3];           /**< Playlist widths the header drag edits. */
+  f32 queue_fit_w;       /**< Playlist width the columns were fitted to. */
+  cheese_tooltip_t tip;  /**< The transport tooltip. */
+  cheese_popup_t detail; /**< The now-playing detail popup. */
+  u64 sub_track;         /**< The `player/track` subscription. */
+  example_player_styles_t styles; /**< App-local style table. */
+} example_player_t;
+
+//
+//
+//
+
+/**
+ * @brief Initialise the player's state, music directory queue and bindings.
+ * @details Creates the bound values, scans `music/` relative to the working
+ * directory, probes each supported audio file with ham's decoder, fills the
+ * queue with the discovered tracks, and subscribes to `player/track` so
+ * selecting a track opens and starts it.
+ *
+ * @param p The state to initialise.
+ * @param persistent The app's persistent arena, which owns strings, tracks,
+ * the ham player, and animation channels.
+ * @param store The frame's value store.
+ * @param font The window font.
+ */
+void player_init(example_player_t *p, arena_t *persistent,
+                 cheese_state_store_t *store, cheese_font_t *font);
+
+//
+//
+//
+
+/**
+ * @brief Poll ham playback and advance the UI state by one frame.
+ * @details Copies the player's position, duration, and playing state into the
+ * bound values, and advances to the next queue entry when a track ends.
+ *
+ * @param p The player state.
+ * @param dt The frame's delta time in seconds.
+ */
+void player_tick(example_player_t *p, f32 dt);
+
+//
+//
+//
+
+/**
+ * @brief Draw one frame of the player.
+ * @details The left column carries the spinning vinyl, cover, title, seek bar
+ * and transport; the right column switches between the queue, the lyrics, and
+ * the track's metadata. Clicking the vinyl opens the now-playing detail.
+ *
+ * @param cheese The frame's cheese context.
+ * @param p The player state.
+ */
+void player_draw(cheese_t *cheese, example_player_t *p);
+
+//
+//
+//
+
+/**
+ * @brief Release the player's cover texture, ham player, and subscriptions.
+ *
+ * @param cheese The frame's cheese context.
+ * @param p The player state.
+ */
+void player_destroy(cheese_t *cheese, example_player_t *p);
+
+//
+//
+//
+
+#endif // !EXAMPLES_APPS_PLAYER_H

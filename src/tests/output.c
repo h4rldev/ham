@@ -1,0 +1,221 @@
+/***********************************/
+
+#include <assert.h>
+
+#include <htils/arena.h>
+#include <htils/basictypes.h>
+
+#include <ham/ffmpeg_types.h>
+#include <ham/output.h>
+#include <ham/types.h>
+
+/***********************************/
+
+/**
+ * @brief Assert two float samples stay within 0.0001 of each other.
+ *
+ * @param actual Actual sample.
+ * @param expected Expected sample.
+ */
+static void check_close(f32 actual, f32 expected) {
+  f32 diff = actual - expected;
+  assert(diff > -0.0001f && diff < 0.0001f);
+}
+
+//
+//
+//
+
+int main(void) {
+  arena_t *arena = arena_new(MiB(16), MiB(1));
+  ham_error_t err = {0};
+  ham_output_t *out = null;
+
+  ham_output_format_t format = {0, 2};
+  assert(!ham_output_open(&out, arena, &format, &err));
+  assert(out == null && err.message != null);
+
+  format = (ham_output_format_t){8000, 0};
+  assert(!ham_output_open(&out, arena, &format, &err));
+  assert(out == null && err.message != null);
+
+  format = (ham_output_format_t){HAM_MAX_SAMPLE_RATE + 1, 2};
+  assert(!ham_output_open(&out, arena, &format, &err));
+  assert(out == null && err.message != null);
+
+  format = (ham_output_format_t){8000, HAM_MAX_CHANNELS + 1};
+  assert(!ham_output_open(&out, arena, &format, &err));
+  assert(out == null && err.message != null);
+
+  format = (ham_output_format_t){8000, 2};
+  assert(!ham_output_open(null, arena, &format, &err));
+  assert(err.message != null);
+  assert(!ham_output_open(&out, null, &format, &err));
+  assert(out == null && err.message != null);
+  assert(!ham_output_open(&out, arena, null, &err));
+  assert(out == null && err.message != null);
+
+  assert(ham_output_open(&out, arena, &format, &err));
+  assert(out != null && err.message == null);
+
+  ham_output_stats_t stats = {0};
+  assert(ham_output_stats(out, &stats));
+  assert(stats.sample_rate == 8000u && stats.channels == 2u);
+  assert(stats.queued_frames == 0);
+  assert(stats.frames_played == 0 && stats.underruns == 0);
+  assert(!ham_output_stats(null, &stats));
+  assert(stats.sample_rate == 0);
+  assert(!ham_output_stats(out, null));
+
+  f32 input[8] = {1.0f, -1.0f, 0.5f, -0.5f, 0.0f, 0.25f, -0.25f, 2.0f};
+  ham_pcm_t pcm = {
+      .samples = input,
+      .frames = 4,
+      .channels = 2,
+      .sample_rate = 8000,
+  };
+  assert(ham_output_push(out, &pcm, &err) == 4);
+  assert(err.message == null);
+  assert(ham_output_stats(out, &stats) && stats.queued_frames == 4);
+
+  f32 pulled[8] = {0};
+  ham_output_pull(out, pulled, 4);
+  for (u32 i = 0; i < 8; i++)
+    assert(pulled[i] == input[i]);
+  assert(ham_output_stats(out, &stats));
+  assert(stats.queued_frames == 0 && stats.frames_played == 4);
+  assert(stats.underruns == 0);
+
+  for (u32 i = 0; i < 8; i++)
+    pulled[i] = 7.0f;
+  ham_output_pull(out, pulled, 4);
+  for (u32 i = 0; i < 8; i++)
+    assert(pulled[i] == 0.0f);
+  assert(ham_output_stats(out, &stats));
+  assert(stats.frames_played == 4 && stats.underruns == 1);
+
+  f32 partial[4] = {0.125f, -0.125f, 0.75f, -0.75f};
+  pcm = (ham_pcm_t){
+      .samples = partial,
+      .frames = 2,
+      .channels = 2,
+      .sample_rate = 8000,
+  };
+  assert(ham_output_push(out, &pcm, &err) == 2);
+  for (u32 i = 0; i < 8; i++)
+    pulled[i] = 9.0f;
+  ham_output_pull(out, pulled, 4);
+  for (u32 i = 0; i < 4; i++)
+    assert(pulled[i] == partial[i]);
+  for (u32 i = 4; i < 8; i++)
+    assert(pulled[i] == 0.0f);
+  assert(ham_output_stats(out, &stats));
+  assert(stats.frames_played == 6 && stats.underruns == 2);
+
+  assert(ham_output_push(out, null, &err) == -1);
+  assert(err.message != null);
+  pcm = (ham_pcm_t){
+      .samples = null,
+      .frames = 1,
+      .channels = 2,
+      .sample_rate = 8000,
+  };
+  assert(ham_output_push(out, &pcm, &err) == -1);
+  assert(err.message != null);
+  pcm.samples = input;
+  pcm.frames = 0;
+  assert(ham_output_push(out, &pcm, &err) == -1);
+  assert(err.message != null);
+  pcm.frames = HAM_MAX_FRAMES_PER_READ + 1;
+  assert(ham_output_push(out, &pcm, &err) == -1);
+  assert(err.message != null);
+  pcm.frames = 1;
+  pcm.channels = 0;
+  assert(ham_output_push(out, &pcm, &err) == -1);
+  assert(err.message != null);
+  pcm.channels = 2;
+  pcm.sample_rate = 0;
+  assert(ham_output_push(out, &pcm, &err) == -1);
+  assert(err.message != null);
+
+  const u32 ring_frames = 65536u;
+  f32 *big = arena_alloc(arena, f32, (u64)ring_frames * 2u);
+  assert(big != null);
+  for (u32 i = 0; i < ring_frames * 2u; i++)
+    big[i] = (f32)(i % 17u) * 0.0625f;
+
+  pcm = (ham_pcm_t){
+      .samples = big,
+      .frames = 4096,
+      .channels = 2,
+      .sample_rate = 8000,
+  };
+
+  for (u32 i = 0; i < ring_frames / 4096u; i++)
+    assert(ham_output_push(out, &pcm, &err) == 4096);
+  assert(ham_output_stats(out, &stats));
+  assert(stats.queued_frames == ring_frames);
+
+  pcm.frames = 1;
+  assert(ham_output_push(out, &pcm, &err) == 0);
+  assert(err.message == null);
+
+  f32 drain[200];
+  ham_output_pull(out, drain, 100);
+  assert(ham_output_stats(out, &stats));
+  assert(stats.queued_frames == ring_frames - 100u);
+
+  pcm.frames = 100;
+  assert(ham_output_push(out, &pcm, &err) == 100);
+  assert(ham_output_stats(out, &stats));
+  assert(stats.queued_frames == ring_frames);
+
+  ham_output_pull(out, big, ring_frames);
+  assert(ham_output_stats(out, &stats));
+  assert(stats.queued_frames == 0);
+  assert(stats.underruns == 2);
+
+  f32 mono[8] = {0.25f, 0.25f, 0.25f, 0.25f, 0.25f, 0.25f, 0.25f, 0.25f};
+  pcm = (ham_pcm_t){
+      .samples = mono,
+      .frames = 8,
+      .channels = 1,
+      .sample_rate = 8000,
+  };
+  assert(ham_output_push(out, &pcm, &err) == 8);
+  assert(ham_output_stats(out, &stats) && stats.queued_frames == 8);
+  f32 converted[16] = {0};
+  ham_output_pull(out, converted, 8);
+  for (u32 i = 0; i < 16; i++)
+    check_close(converted[i], 0.25f);
+
+  f32 mono64[64];
+  for (u32 i = 0; i < 64; i++)
+    mono64[i] = 0.25f;
+  pcm = (ham_pcm_t){
+      .samples = mono64,
+      .frames = 64,
+      .channels = 1,
+      .sample_rate = 4000,
+  };
+  assert(ham_output_push(out, &pcm, &err) == 64);
+  assert(ham_output_stats(out, &stats));
+  assert(stats.queued_frames > 0 && stats.queued_frames <= 128);
+  u32 queued = stats.queued_frames;
+  assert(queued <= 256u);
+  f32 rate_buffer[256u * 2u];
+  ham_output_pull(out, rate_buffer, queued);
+  assert(ham_output_stats(out, &stats));
+  assert(stats.queued_frames == 0);
+  assert(stats.underruns == 2);
+  check_close(rate_buffer[(size_t)(queued - 1u) * 2u], 0.25f);
+  check_close(rate_buffer[(size_t)(queued - 1u) * 2u + 1u], 0.25f);
+
+  ham_output_stop(out);
+  ham_output_stop(out);
+  ham_output_close(out);
+  ham_output_close(null);
+  ham_output_stop(null);
+
+  return 0;
+}
