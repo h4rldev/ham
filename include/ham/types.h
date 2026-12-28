@@ -9,6 +9,7 @@
 /***********************************/
 
 #include <htils/basictypes.h>
+#include <htils/stringmap.h>
 
 /***********************************/
 
@@ -32,6 +33,23 @@
 
 /** Largest custom header string in bytes, including the null terminator. */
 #define HAM_SOURCE_HEADERS_MAX 4096u
+
+/** Largest normalized tag key in bytes, including the null terminator. */
+#define HAM_METADATA_KEY_MAX 128u
+
+/** Largest single tag value or artwork description in bytes, including the
+ * null terminator. */
+#define HAM_METADATA_VALUE_MAX 65536u
+
+/** Largest number of tag values retained in one metadata snapshot. */
+#define HAM_METADATA_TAG_MAX 512u
+
+/** Largest number of artwork entries retained in one metadata snapshot. */
+#define HAM_METADATA_ARTWORK_MAX 16u
+
+/** Largest total snapshot bytes for tag text, technical strings, artwork
+ * metadata, and artwork bytes. */
+#define HAM_METADATA_SNAPSHOT_MAX (32u * 1024u * 1024u)
 
 //
 //
@@ -250,5 +268,182 @@ typedef struct ham_source {
  * decoder backend.
  */
 typedef struct ham_decoder ham_decoder_t;
+
+//
+//
+//
+
+/**
+ * @brief One or more UTF-8 values for a normalized tag header.
+ *
+ * @details Values are arena-owned and immutable. Multi-value tags keep their
+ * source order; the values pointer is null when count is zero.
+ */
+typedef struct ham_tag_values {
+  const cstr **values; /**< Arena-owned UTF-8 values, or null when empty. */
+  u32 count;           /**< Number of values. */
+} ham_tag_values_t;
+
+//
+//
+//
+
+/**
+ * @brief Standard attached-picture types.
+ *
+ * @details Values follow the ID3v2 and Vorbis picture type numbering.
+ */
+typedef enum ham_artwork_type {
+  HAM_ARTWORK_OTHER,              /**< Other or unspecified picture. */
+  HAM_ARTWORK_ICON_32,            /**< 32x32 file icon. */
+  HAM_ARTWORK_ICON_OTHER,         /**< Other file icon. */
+  HAM_ARTWORK_FRONT_COVER,        /**< Front cover. */
+  HAM_ARTWORK_BACK_COVER,         /**< Back cover. */
+  HAM_ARTWORK_LEAFLET,            /**< Leaflet page. */
+  HAM_ARTWORK_MEDIA,              /**< Media label side. */
+  HAM_ARTWORK_LEAD_ARTIST,        /**< Lead artist or performer. */
+  HAM_ARTWORK_ARTIST,             /**< Artist or performer. */
+  HAM_ARTWORK_CONDUCTOR,          /**< Conductor. */
+  HAM_ARTWORK_BAND,               /**< Band or orchestra. */
+  HAM_ARTWORK_COMPOSER,           /**< Composer. */
+  HAM_ARTWORK_LYRICIST,           /**< Lyricist or text writer. */
+  HAM_ARTWORK_RECORDING_LOCATION, /**< Recording location. */
+  HAM_ARTWORK_DURING_RECORDING,   /**< Image during recording. */
+  HAM_ARTWORK_DURING_PERFORMANCE, /**< Image during performance. */
+  HAM_ARTWORK_SCREEN_CAPTURE,     /**< Video screen capture. */
+  HAM_ARTWORK_BRIGHT_FISH,        /**< A bright coloured fish. */
+  HAM_ARTWORK_ILLUSTRATION,       /**< Illustration. */
+  HAM_ARTWORK_BAND_LOGO,          /**< Band or artist logotype. */
+  HAM_ARTWORK_PUBLISHER_LOGO,     /**< Publisher or studio logotype. */
+} ham_artwork_type_t;
+
+//
+//
+//
+
+/**
+ * @brief One attached or provider-supplied artwork payload.
+ *
+ * @details Bytes are the original encoded image; ham does not decode or
+ * resize them. Entries are arena-owned and immutable, and index is their
+ * zero-based order in the metadata snapshot.
+ */
+typedef struct ham_metadata_artwork {
+  const cstr *mime;        /**< MIME hint, or null when unknown. */
+  const cstr *description; /**< Picture description, or null when absent. */
+  ham_artwork_type_t type; /**< Picture type, or @ref HAM_ARTWORK_OTHER. */
+  u32 index;               /**< Zero-based order in the snapshot. */
+  const u8 *bytes;         /**< Encoded image bytes, or null when empty. */
+  u64 size;                /**< Size of bytes in bytes. */
+} ham_metadata_artwork_t;
+
+//
+//
+//
+
+/**
+ * @brief Normalized known tags derived from the tag map.
+ *
+ * @details Pointers reference arena-owned strings and arrays in the snapshot.
+ * Single-valued fields use the first value of their canonical header; list
+ * fields preserve every value of their multi-value header. Numeric and
+ * boolean fields are zero or false when absent or unparsable.
+ */
+typedef struct ham_metadata_known {
+  const cstr *title;         /**< Track title. */
+  const cstr *sort_title;    /**< Sort title. */
+  const cstr *album;         /**< Album title. */
+  const cstr *sort_album;    /**< Sort album. */
+  const cstr *album_artist;  /**< Album artist. */
+  const cstr **artists;      /**< Artist values, or null when empty. */
+  u32 artist_count;          /**< Number of artist values. */
+  const cstr **genres;       /**< Genre values, or null when empty. */
+  u32 genre_count;           /**< Number of genre values. */
+  const cstr **composers;    /**< Composer values, or null when empty. */
+  u32 composer_count;        /**< Number of composer values. */
+  const cstr **lyricists;    /**< Lyricist values, or null when empty. */
+  u32 lyricist_count;        /**< Number of lyricist values. */
+  u32 track_number;          /**< Track number, or zero when unknown. */
+  u32 track_total;           /**< Track total, or zero when unknown. */
+  u32 disc_number;           /**< Disc number, or zero when unknown. */
+  u32 disc_total;            /**< Disc total, or zero when unknown. */
+  const cstr *date;          /**< Date or year string. */
+  const cstr *original_date; /**< Original date or year string. */
+  f64 bpm;                   /**< Beats per minute when parsed. */
+  b32 has_bpm;               /**< True when @c bpm was parsed. */
+  b32 compilation;           /**< Compilation flag when parsed. */
+  b32 has_compilation;       /**< True when @c compilation is known. */
+  const cstr *comment;       /**< Comment text. */
+  const cstr *lyrics;        /**< Lyrics text. */
+  const cstr *label;         /**< Record label. */
+  const cstr *copyright;     /**< Copyright notice. */
+  const cstr *isrc;          /**< ISRC code. */
+  const cstr *encoder;       /**< Encoder name. */
+  const cstr *grouping;      /**< Grouping text. */
+  const cstr *musicbrainz_recording_id; /**< MusicBrainz recording ID. */
+  const cstr *musicbrainz_release_id;   /**< MusicBrainz release ID. */
+  const cstr
+      *musicbrainz_release_group_id; /**< MusicBrainz release group ID. */
+  const cstr *musicbrainz_artist_id; /**< MusicBrainz artist ID. */
+  const cstr *musicbrainz_work_id;   /**< MusicBrainz work ID. */
+} ham_metadata_known_t;
+
+//
+//
+//
+
+/**
+ * @brief Technical fields recorded when a source was probed.
+ */
+typedef struct ham_metadata_technical {
+  const cstr *codec;     /**< Codec name, or null when unknown. */
+  const cstr *container; /**< Container or format name, or null when unknown. */
+  u32 sample_rate;       /**< Native sample rate in Hz. */
+  u32 channels;          /**< Native channel count. */
+  u32 bits_per_sample;   /**< Bit depth, or zero when unknown. */
+  u32 bit_rate;          /**< Bits per second, or zero when unknown. */
+  u64 duration_frames;   /**< Duration in native frames when known. */
+  b32 has_duration;      /**< True when @c duration_frames is known. */
+  b32 seekable;          /**< True when the source supports seeking. */
+} ham_metadata_technical_t;
+
+//
+//
+//
+
+/**
+ * @brief Immutable metadata and artwork snapshot for one source.
+ *
+ * @details @c tags maps normalized lowercase header names to multi-value
+ * lists; common aliases such as albumartist and tracknumber are canonicalized
+ * in memory without modifying the source. @c known is normalized from the
+ * map. The snapshot owns its strings, arrays, and artwork bytes in an arena;
+ * missing tags and artwork are normal empty fields. @c truncated is true when
+ * a cap or malformed entry caused metadata to be omitted.
+ */
+typedef struct ham_metadata {
+  stringmap_t *tags; /**< Normalized header map to @ref ham_tag_values_t. */
+  ham_metadata_known_t known;         /**< Normalized known tags. */
+  ham_metadata_technical_t technical; /**< Technical stream fields. */
+  ham_metadata_artwork_t *artwork;    /**< Artwork array, or null when empty. */
+  u32 artwork_count;                  /**< Number of artwork entries. */
+  b32 truncated; /**< True when metadata was capped or omitted. */
+} ham_metadata_t;
+
+//
+//
+//
+
+/**
+ * @brief One batch probe result.
+ *
+ * @details On failure @c ok is false, @c error holds the reason, and
+ * @c metadata is zeroed. On success @c ok is true and @c metadata is filled.
+ */
+typedef struct ham_metadata_result {
+  b32 ok;                  /**< True when this item probed successfully. */
+  ham_metadata_t metadata; /**< Metadata snapshot for this item. */
+  ham_error_t error;       /**< Per-item error, or null on success. */
+} ham_metadata_result_t;
 
 #endif // !HAM_TYPES_H

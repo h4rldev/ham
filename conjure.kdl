@@ -72,12 +72,12 @@ project {
       tests {
         ham-butter-wayland {
           src "examples/butter.c" "examples/apps" "renderers/butter.c"
-          ld_flags -lbutter-wayland -lbread-wayland -lwayland-client -lwayland-cursor -lxkbcommon -lvulkan -ldl -lm
+          ld_flags -lmozzarella -lbutter-wayland -lbread-wayland -lwayland-client -lwayland-cursor -lxkbcommon -lvulkan -ldl -lm
         }
 
         ham-butter-x11 {
           src "examples/butter.c" "examples/apps" "renderers/butter.c"
-          ld_flags -lbutter-x11 -lbread-x11 -lxkbcommon -lxkbcommon-x11 -lxcb -lxcb-icccm -lxcb-cursor -lxcb-randr -lxkbcommon -lvulkan -ldl -lm
+          ld_flags -lmozzarella -lbutter-x11 -lbread-x11 -lxkbcommon -lxkbcommon-x11 -lxcb -lxcb-icccm -lxcb-cursor -lxcb-randr -lxkbcommon -lvulkan -ldl -lm
         }
       }
     }

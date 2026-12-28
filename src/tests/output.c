@@ -211,6 +211,66 @@ int main(void) {
   check_close(rate_buffer[(size_t)(queued - 1u) * 2u], 0.25f);
   check_close(rate_buffer[(size_t)(queued - 1u) * 2u + 1u], 0.25f);
 
+  const u32 fade_frames = 40u;
+  f32 old_pcm[8] = {0.5f, -0.5f, 0.25f, -0.25f, 0.125f, -0.125f, 0.25f, -0.25f};
+  pcm = (ham_pcm_t){
+      .samples = old_pcm,
+      .frames = 4,
+      .channels = 2,
+      .sample_rate = 8000,
+  };
+  assert(ham_output_push(out, &pcm, &err) == 4);
+  ham_output_pull(out, drain, 4);
+  u64 played = 0;
+  u64 underruns = 0;
+  assert(ham_output_stats(out, &stats));
+  played = stats.frames_played;
+  underruns = stats.underruns;
+
+  assert(ham_output_push(out, &pcm, &err) == 4);
+  ham_output_flush(out);
+  assert(ham_output_stats(out, &stats));
+  assert(stats.queued_frames == 0);
+  assert(stats.frames_played == played && stats.underruns == underruns);
+
+  f32 fade_pcm[128] = {0};
+  for (u32 i = 0; i < fade_frames * 2u; i++)
+    fade_pcm[i] = 9.0f;
+  ham_output_pull(out, fade_pcm, fade_frames);
+  for (u32 i = 0; i < fade_frames; i++) {
+    f32 gain = (f32)(fade_frames - i - 1u) / (f32)(fade_frames - 1u);
+    check_close(fade_pcm[i * 2u], old_pcm[6] * gain);
+    check_close(fade_pcm[i * 2u + 1u], old_pcm[7] * gain);
+  }
+
+  assert(ham_output_stats(out, &stats));
+  assert(stats.frames_played == played && stats.underruns == underruns);
+
+  f32 new_pcm[2u * 128u + 2u];
+  for (u32 i = 0; i < fade_frames * 2u + 2u; i++)
+    new_pcm[i] = 1.0f;
+  pcm = (ham_pcm_t){
+      .samples = new_pcm,
+      .frames = fade_frames + 1u,
+      .channels = 2,
+      .sample_rate = 8000,
+  };
+
+  assert(ham_output_push(out, &pcm, &err) == (i32)(fade_frames + 1u));
+  f32 pulled_new[2u * 128u] = {0};
+  ham_output_pull(out, pulled_new, fade_frames + 1u);
+  for (u32 i = 0; i < fade_frames; i++) {
+    f32 gain = (f32)(i + 1u) / (f32)fade_frames;
+    check_close(pulled_new[i * 2u], gain);
+    check_close(pulled_new[i * 2u + 1u], gain);
+  }
+
+  check_close(pulled_new[fade_frames * 2u], 1.0f);
+  check_close(pulled_new[fade_frames * 2u + 1u], 1.0f);
+  assert(ham_output_stats(out, &stats));
+  assert(stats.frames_played == played + fade_frames + 1u);
+  assert(stats.underruns == underruns);
+
   ham_output_stop(out);
   ham_output_stop(out);
   ham_output_close(out);

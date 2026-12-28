@@ -1,5 +1,6 @@
 /***********************************/
 
+#include <htils/math.h>
 #include <stdatomic.h>
 #include <string.h>
 
@@ -26,24 +27,34 @@
 #define HAM_OUTPUT_RING_FRAMES 65536u
 #define HAM_OUTPUT_RING_MASK (HAM_OUTPUT_RING_FRAMES - 1u)
 #define HAM_OUTPUT_CONNECT_TIMEOUT_SEC 5
+#define HAM_OUTPUT_FADE_MS 5u
 
 /** @brief Private output state behind @ref ham_output_t. */
 struct ham_output {
-  ham_output_format_t format;      /**< Requested device format. */
-  f32 *ring;                       /**< Interleaved F32LE ring storage. */
-  f32 *scratch;                    /**< Converted chunk before ring copy. */
-  swr_context_t *swr;              /**< Converter from caller PCM to device. */
-  u32 swr_rate;                    /**< Input rate configured in @c swr. */
-  u32 swr_channels;                /**< Input channels configured in @c swr. */
-  atomic_u64 head;                 /**< Monotonic frames written by producer. */
-  atomic_u64 tail;                 /**< Monotonic frames consumed by pull. */
-  atomic_u64 frames_played;        /**< Real frames pulled from the ring. */
-  atomic_u64 underruns;            /**< Pulls that had to fill silence. */
-  struct pw_thread_loop *loop;     /**< PipeWire thread loop, or null. */
-  struct pw_context *context;      /**< PipeWire context, or null. */
-  struct pw_core *core;            /**< PipeWire core, or null. */
-  struct pw_stream *stream;        /**< Playback stream, or null. */
-  struct spa_hook stream_listener; /**< Stream event hook. */
+  ham_output_format_t format; /**< Requested device format. */
+  f32 *ring;                  /**< Interleaved F32LE ring storage. */
+  f32 *scratch;               /**< Converted chunk before ring copy. */
+  swr_context_t *swr;         /**< Converter from caller PCM to device. */
+  u32 swr_rate;               /**< Input rate configured in @c swr. */
+  u32 swr_channels;           /**< Input channels configured in @c swr. */
+  atomic_u64 head;            /**< Monotonic frames written by producer. */
+  atomic_u64 tail;            /**< Monotonic frames consumed by pull. */
+  atomic_u64 frames_played;   /**< Real frames pulled from the ring. */
+  atomic_u64 underruns;       /**< Pulls that had to fill silence. */
+  atomic_u32 fade_out_epoch;  /**< Bumped when a flush should fade out. */
+  atomic_u32 fade_in_epoch;   /**< Bumped on every flush to fade in. */
+  u32 fade_frames;            /**< De-click ramp length in output frames. */
+  u32 fade_out_seen;          /**< Last fade-out epoch pull observed. */
+  u32 fade_in_seen;           /**< Last fade-in epoch pull observed. */
+  u32 fade_out_left;          /**< Frames left in the current fade-out. */
+  u32 fade_in_left;           /**< Frames left in the current fade-in. */
+  f32 fade_anchor[HAM_MAX_CHANNELS];  /**< Last frame before fade-out began. */
+  f32 last_frame[HAM_MAX_CHANNELS];   /**< Last output frame, for fading. */
+  struct pw_thread_loop *loop;        /**< PipeWire thread loop, or null. */
+  struct pw_context *context;         /**< PipeWire context, or null. */
+  struct pw_core *core;               /**< PipeWire core, or null. */
+  struct pw_stream *stream;           /**< Playback stream, or null. */
+  struct spa_hook stream_listener;    /**< Stream event hook. */
   enum pw_stream_state connect_state; /**< Last reported stream state. */
   b32 connect_done;                   /**< True once connect wait can end. */
   b32 loop_started;                   /**< True while the thread loop runs. */
@@ -364,6 +375,11 @@ b32 ham_output_open(ham_output_t **out, arena_t *arena,
   atomic_init(&dec->tail, 0);
   atomic_init(&dec->frames_played, 0);
   atomic_init(&dec->underruns, 0);
+  u32 fade_frames = (format->sample_rate * HAM_OUTPUT_FADE_MS) / 1000u;
+  dec->fade_frames = fade_frames > 1u ? fade_frames : 2u;
+  atomic_init(&dec->fade_out_epoch, 0);
+  atomic_init(&dec->fade_in_epoch, 0);
+
   *out = dec;
   return true;
 }
@@ -588,31 +604,86 @@ void ham_output_pull(ham_output_t *out, f32 *dst, u32 frames) {
   if (!out || !dst || frames == 0)
     return;
 
+  u32 channels = out->format.channels;
+  u32 fade_out_epoch =
+      atomic_load_explicit(&out->fade_out_epoch, memory_order_acquire);
+  if (fade_out_epoch != out->fade_out_seen) {
+    out->fade_out_seen = fade_out_epoch;
+    out->fade_out_left = out->fade_frames;
+    memcpy(out->fade_anchor, out->last_frame, (size_t)channels * sizeof(f32));
+  }
+
+  u32 written = 0;
+  if (out->fade_out_left > 0) {
+    u32 n = htils_min(out->fade_out_left, frames);
+    f32 denom = (f32)(out->fade_frames - 1u);
+    for (u32 i = 0; i < n; i++) {
+      f32 gain = (f32)(out->fade_out_left - i - 1u) / denom;
+      f32 *frame = dst + (size_t)i * channels;
+      for (u32 ch = 0; ch < channels; ch++)
+        frame[ch] = out->fade_anchor[ch] * gain;
+    }
+
+    memcpy(out->last_frame, dst + (size_t)(n - 1u) * channels,
+           (size_t)channels * sizeof(f32));
+    out->fade_out_left -= n;
+    written = n;
+  }
+
+  u32 fade_in_epoch =
+      atomic_load_explicit(&out->fade_in_epoch, memory_order_acquire);
+  if (fade_in_epoch != out->fade_in_seen) {
+    out->fade_in_seen = fade_in_epoch;
+    out->fade_in_left = out->fade_frames;
+  }
+
   u32 copied = 0;
-  for (;;) {
-    u64 head = atomic_load_explicit(&out->head, memory_order_acquire);
-    u64 tail = atomic_load_explicit(&out->tail, memory_order_relaxed);
-    u64 available = head >= tail ? head - tail : 0;
-    if (available > HAM_OUTPUT_RING_FRAMES)
-      available = HAM_OUTPUT_RING_FRAMES;
+  if (written < frames) {
+    u32 need = frames - written;
+    f32 *dst_rest = dst + (size_t)written * channels;
+    for (;;) {
+      u64 head = atomic_load_explicit(&out->head, memory_order_acquire);
+      u64 tail = atomic_load_explicit(&out->tail, memory_order_relaxed);
+      u64 available = head >= tail ? head - tail : 0;
+      if (available > HAM_OUTPUT_RING_FRAMES)
+        available = HAM_OUTPUT_RING_FRAMES;
 
-    copied = available < frames ? (u32)available : frames;
-    if (copied == 0)
-      break;
+      copied = available < need ? (u32)available : need;
+      if (copied == 0)
+        break;
 
-    ring_read(out, tail, dst, copied);
-    if (atomic_compare_exchange_strong_explicit(
-            &out->tail, &tail, tail + copied, memory_order_release,
-            memory_order_relaxed)) {
-      atomic_fetch_add_explicit(&out->frames_played, copied,
-                                memory_order_relaxed);
-      break;
+      ring_read(out, tail, dst_rest, copied);
+      if (atomic_compare_exchange_strong_explicit(
+              &out->tail, &tail, tail + copied, memory_order_release,
+              memory_order_relaxed)) {
+        atomic_fetch_add_explicit(&out->frames_played, copied,
+                                  memory_order_relaxed);
+        break;
+      }
+    }
+
+    if (copied > 0) {
+      u32 ramp = copied < out->fade_in_left ? copied : out->fade_in_left;
+      u32 base = out->fade_frames - out->fade_in_left;
+      for (u32 i = 0; i < copied; i++) {
+        f32 *frame = dst_rest + (size_t)i * channels;
+        if (i < ramp) {
+          f32 gain = (f32)(base + i + 1u) / (f32)out->fade_frames;
+          for (u32 ch = 0; ch < channels; ch++)
+            frame[ch] *= gain;
+        }
+        memcpy(out->last_frame, frame, (size_t)channels * sizeof(f32));
+      }
+
+      out->fade_in_left -= ramp;
+      written += copied;
     }
   }
 
-  if (copied < frames) {
-    memset(dst + (size_t)copied * out->format.channels, 0,
-           (size_t)(frames - copied) * out->format.channels * sizeof(f32));
+  if (written < frames) {
+    memset(dst + (size_t)written * channels, 0,
+           (size_t)(frames - written) * channels * sizeof(f32));
+    memset(out->last_frame, 0, (size_t)channels * sizeof(f32));
     atomic_fetch_add_explicit(&out->underruns, 1, memory_order_relaxed);
   }
 }
@@ -625,6 +696,10 @@ void ham_output_flush(ham_output_t *out) {
   u64 tail = atomic_load_explicit(&out->tail, memory_order_relaxed);
   if (head > tail)
     atomic_store_explicit(&out->tail, head, memory_order_release);
+
+  if (atomic_load_explicit(&out->frames_played, memory_order_relaxed) > 0)
+    atomic_fetch_add_explicit(&out->fade_out_epoch, 1u, memory_order_release);
+  atomic_fetch_add_explicit(&out->fade_in_epoch, 1u, memory_order_release);
 }
 
 b32 ham_output_stats(const ham_output_t *out, ham_output_stats_t *stats) {

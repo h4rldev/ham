@@ -1,11 +1,12 @@
 /***********************************/
 
 #include <assert.h>
-#include <string.h>
+#include <stdatomic.h>
 #include <time.h>
 
 #include <htils/arena.h>
 #include <htils/basictypes.h>
+#include <htils/thread.h>
 
 #include <libavutil/log.h>
 
@@ -16,7 +17,12 @@
 
 /***********************************/
 
-/** @brief Embedded 16-frame 8 kHz stereo 16-bit WAV fixture for player tests. */
+/** Frames in the 5ms de-click ramp at the 8kHz test rate. */
+#define PLAYER_TEST_FADE_FRAMES 40u
+
+/**
+ * @brief Embedded 16-frame 8 kHz stereo 16-bit WAV fixture for player tests.
+ */
 static const u8 wav_fixture[] = {
     0x52, 0x49, 0x46, 0x46, 0x64, 0x00, 0x00, 0x00, 0x57, 0x41, 0x56, 0x45,
     0x66, 0x6d, 0x74, 0x20, 0x10, 0x00, 0x00, 0x00, 0x01, 0x00, 0x02, 0x00,
@@ -76,6 +82,42 @@ static void sleep_ms(u32 ms) {
   struct timespec ts = {.tv_sec = (time_t)(ms / 1000u),
                         .tv_nsec = (long)(ms % 1000u) * 1000000L};
   nanosleep(&ts, null);
+}
+
+//
+//
+//
+
+/** @brief Background metadata reader state. */
+typedef struct metadata_reader {
+  ham_player_t *player;  /**< Player to query. */
+  atomic_int stop;       /**< Set to stop the reader. */
+  atomic_int reads;      /**< Completed queries. */
+  htils_thread_t thread; /**< Reader thread. */
+} metadata_reader_t;
+
+//
+//
+//
+
+/** @brief Repeatedly query metadata while playback runs. */
+static void metadata_reader_thread(void *arg) {
+  metadata_reader_t *reader = arg;
+  while (!atomic_load(&reader->stop)) {
+    ham_metadata_t metadata = {0};
+    assert(ham_player_metadata(reader->player, &metadata));
+    assert(metadata.tags != null && metadata.tags->count == 0u);
+    assert(metadata.known.title == null);
+    assert(metadata.artwork == null && metadata.artwork_count == 0u);
+    assert(!metadata.truncated);
+    assert(metadata.technical.sample_rate == 8000u);
+    assert(metadata.technical.channels == 2u);
+    assert(metadata.technical.duration_frames == 16u);
+    assert(metadata.technical.has_duration);
+    assert(metadata.technical.seekable);
+    atomic_fetch_add(&reader->reads, 1);
+    sleep_ms(1);
+  }
 }
 
 //
@@ -157,10 +199,26 @@ static void wait_queued(ham_output_t *out, u32 frames) {
  */
 static void check_frames(const f32 *pcm, u32 first, u32 frames, f32 gain) {
   for (u32 i = 0; i < frames; i++) {
-    assert(close_enough(pcm[i * 2u], expected_sample(first + i, 0) * gain));
+    f32 fade = (f32)(i + 1u) / (f32)PLAYER_TEST_FADE_FRAMES;
     assert(
-        close_enough(pcm[i * 2u + 1u], expected_sample(first + i, 1) * gain));
+        close_enough(pcm[i * 2u], expected_sample(first + i, 0) * gain * fade));
+    assert(close_enough(pcm[i * 2u + 1u],
+                        expected_sample(first + i, 1) * gain * fade));
   }
+}
+
+//
+//
+//
+
+/**
+ * @brief Pull through the synthetic de-click fade-out after a flush.
+ *
+ * @param out Open output used as the fake sink.
+ */
+static void drain_flush(ham_output_t *out) {
+  f32 pcm[PLAYER_TEST_FADE_FRAMES * 2u];
+  ham_output_pull(out, pcm, PLAYER_TEST_FADE_FRAMES);
 }
 
 //
@@ -198,6 +256,13 @@ int main(void) {
   assert(ham_player_set_volume(p, 1.1f) == false);
   assert(ham_player_set_volume(p, 1.0f));
 
+  ham_metadata_t metadata = {0};
+  assert(ham_player_metadata(null, &metadata) == false);
+  assert(metadata.tags == null);
+  assert(ham_player_metadata(p, null) == false);
+  assert(ham_player_metadata(p, &metadata) == false);
+  assert(metadata.tags == null);
+
   ham_source_t source = {0};
   assert(
       ham_source_init_memory(&source, wav_fixture, sizeof(wav_fixture), &err));
@@ -216,6 +281,24 @@ int main(void) {
   assert(status.volume == 1.0f);
   assert(status.error.message == null);
 
+  assert(ham_player_metadata(p, &metadata));
+  assert(metadata.tags != null && metadata.tags->count == 0u);
+  assert(metadata.known.title == null);
+  assert(metadata.artwork == null && metadata.artwork_count == 0u);
+  assert(!metadata.truncated);
+  assert(metadata.technical.sample_rate == 8000u);
+  assert(metadata.technical.channels == 2u);
+  assert(metadata.technical.duration_frames == 16u);
+  assert(metadata.technical.has_duration);
+  assert(metadata.technical.seekable);
+  assert(strcmp(metadata.technical.codec, "pcm_s16le") == 0);
+  assert(strcmp(metadata.technical.container, "wav") == 0);
+
+  metadata_reader_t reader = {.player = p};
+  atomic_init(&reader.stop, 0);
+  atomic_init(&reader.reads, 0);
+  assert(htils_thread_start(&reader.thread, metadata_reader_thread, &reader));
+
   assert(ham_player_seek(p, 17, &err) == false);
   assert(err.message != null);
 
@@ -231,6 +314,7 @@ int main(void) {
   assert(ham_player_pause(p, &err));
   wait_state(p, HAM_PLAYER_PAUSED);
   wait_position(p, 4u);
+  drain_flush(out);
 
   for (u32 i = 0; i < 8u; i++)
     pcm[i] = 5.0f;
@@ -255,6 +339,7 @@ int main(void) {
   assert(ham_player_seek(p, 8, &err));
   wait_state(p, HAM_PLAYER_PAUSED);
   wait_position(p, 8u);
+  drain_flush(out);
 
   assert(ham_player_play(p, &err));
   wait_state(p, HAM_PLAYER_PLAYING);
@@ -267,6 +352,7 @@ int main(void) {
   assert(ham_player_seek(p, 0, &err));
   wait_state(p, HAM_PLAYER_PAUSED);
   wait_position(p, 0u);
+  drain_flush(out);
   assert(ham_player_set_volume(p, 0.5f));
   assert(ham_player_play(p, &err));
   wait_state(p, HAM_PLAYER_PLAYING);
@@ -280,6 +366,7 @@ int main(void) {
   wait_state(p, HAM_PLAYER_PLAYING);
   wait_position(p, 8u);
   wait_queued(out, 8u);
+  drain_flush(out);
   ham_output_pull(out, pcm, 8u);
   check_frames(pcm, 8, 8, 1.0f);
   wait_state(p, HAM_PLAYER_ENDED);
@@ -287,6 +374,7 @@ int main(void) {
 
   assert(ham_player_seek(p, 0, &err));
   wait_state(p, HAM_PLAYER_PAUSED);
+  drain_flush(out);
   assert(ham_player_play(p, &err));
   wait_state(p, HAM_PLAYER_PLAYING);
   wait_queued(out, 16u);
@@ -297,6 +385,7 @@ int main(void) {
   assert(ham_player_stop(p, &err));
   wait_state(p, HAM_PLAYER_STOPPED);
   wait_position(p, 0u);
+  drain_flush(out);
   for (u32 i = 0; i < 8u; i++)
     pcm[i] = 5.0f;
   ham_output_pull(out, pcm, 4u);
@@ -319,6 +408,19 @@ int main(void) {
   assert(ham_player_state(p, &status));
   assert(status.volume == 0.25f);
 
+  atomic_store(&reader.stop, 1);
+  htils_thread_join(&reader.thread);
+  assert(atomic_load(&reader.reads) > 0);
+
+  u64 used = arena_get_stats(arena).used;
+  for (u32 i = 0; i < 3u; i++) {
+    assert(ham_player_open(p, &source, &err));
+    assert(arena_get_stats(arena).used == used);
+  }
+  assert(ham_player_metadata(p, &metadata));
+  assert(metadata.tags != null && metadata.tags->count == 0u);
+  assert(metadata.technical.sample_rate == 8000u);
+
   static const u8 garbage[16] = {0};
   assert(ham_source_init_memory(&source, garbage, sizeof(garbage), &err));
   assert(ham_player_open(p, &source, &err) == false);
@@ -330,7 +432,12 @@ int main(void) {
   assert(ham_player_play(p, &err) == false);
   assert(err.message != null);
 
-  ham_player_destroy(p);
+  assert(ham_player_metadata(p, &metadata) == false);
+  assert(metadata.tags == null);
+  assert(ham_player_metadata(null, &metadata) == false);
+  assert(metadata.tags == null);
+  assert(ham_player_metadata(p, null) == false);
+
   ham_player_destroy(p);
   ham_player_destroy(null);
   assert(ham_player_state(null, &status) == false);

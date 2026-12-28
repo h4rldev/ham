@@ -18,6 +18,7 @@
 #include <ham/decode.h>
 #include <ham/error.h>
 #include <ham/ffmpeg_types.h>
+#include <ham/metadata.h>
 #include <ham/types.h>
 
 /***********************************/
@@ -63,7 +64,8 @@ struct ham_decoder {
   b32 draining;                    /**< True after EOF is sent to the codec. */
   b32 eof;                         /**< True after the codec reached EOF. */
   b32 seekable;                    /**< True when the source is seekable. */
-  ham_stream_info_t info; /**< Snapshot returned by ham_decoder_info. */
+  ham_stream_info_t info;  /**< Snapshot returned by ham_decoder_info. */
+  ham_metadata_t metadata; /**< Snapshot returned by ham_decoder_metadata. */
 };
 
 //
@@ -631,6 +633,9 @@ b32 ham_decoder_open(ham_decoder_t **out, arena_t *arena,
                   decoder_manifest_seekable(dec->fmt_ctx);
   dec->info.seekable = dec->seekable;
 
+  ham_metadata_capture(dec->fmt_ctx, dec->audio_stream, dec->sample_rate,
+                       dec->channels, arena, &dec->metadata);
+
   *out = dec;
   return true;
 
@@ -648,6 +653,18 @@ b32 ham_decoder_info(const ham_decoder_t *dec, ham_stream_info_t *out) {
     return false;
 
   *out = dec->info;
+  return true;
+}
+
+b32 ham_decoder_metadata(const ham_decoder_t *dec, ham_metadata_t *out) {
+  if (!out)
+    return false;
+
+  *out = (ham_metadata_t){0};
+  if (!dec)
+    return false;
+
+  *out = dec->metadata;
   return true;
 }
 

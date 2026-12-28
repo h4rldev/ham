@@ -3,9 +3,12 @@
 
 /***********************************/
 
+#include <htils/basictypes.h>
+#include <htils/string.h>
+#include <htils/thread.h>
+
 #include <cheese.h>
 #include <ham.h>
-#include <htils/string.h>
 
 #include "../animations.h"
 
@@ -56,11 +59,18 @@ typedef struct {
  * @brief One audio file discovered in the player's music directory.
  */
 typedef struct {
-  const string *title;  /**< File stem shown in the UI. */
+  const string *title;  /**< Metadata title, or the file stem. */
   const string *path;   /**< Path passed to @ref ham_source_init_path. */
+  const string *artist; /**< Joined artist names, or null. */
+  const string *album;  /**< Album title, or null. */
+  const string *genre;  /**< Joined genre names, or null. */
+  const string *date;   /**< Date or year text, or null. */
+  const string *lyrics; /**< Lyrics text, or null. */
   const cstr *codec;    /**< Codec name reported by ham. */
   u32 sample_rate;      /**< Native sample rate in Hz. */
   u32 channels;         /**< Native channel count. */
+  u32 bit_rate;         /**< Native bit rate in bits per second, or zero. */
+  u32 artwork_count;    /**< Embedded artwork entries reported by ham. */
   f64 duration;         /**< Duration in seconds, or zero when unknown. */
   b32 has_duration;     /**< True when @c duration is meaningful. */
   u32 seed;             /**< Seed for the generated cover art. */
@@ -72,13 +82,14 @@ typedef struct {
 
 /**
  * @brief Caller-owned state of the player example app.
- * @details Scans `music/` for audio files, probes them with ham's decoder, and
+ * @details Scans `music/` for audio files, probes their metadata with ham, and
  * plays the selected file through @ref ham_player_t and its PipeWire output.
  * The playing track is held in `player/track`, while the queue is a mutable
  * array of track ids, so reordering the queue never changes which track plays.
  */
 typedef struct {
   arena_t *persistent;           /**< Arena that owns strings and the player. */
+  cheese_t *cheese;              /**< The cheese instance, for frame wakeups. */
   cheese_state_store_t *store;   /**< The frame's value store. */
   cheese_font_t *font;           /**< The window font. */
   cheese_state_t *track;         /**< `player/track`, the track id. */
@@ -88,22 +99,37 @@ typedef struct {
   cheese_state_t *tab;           /**< `player/tab`, the selected panel. */
   cheese_anim_state_t anims;     /**< Transport hover channels. */
   cheese_anim_marquee_t marquee; /**< The now-playing title scroller. */
-  cheese_texture_t art;          /**< The current track's cover. */
-  u32 art_track;                 /**< The track id the cover belongs to. */
-  b32 art_ready;                 /**< A cover has been uploaded. */
-  f32 disc_angle;                /**< The vinyl's rotation, radians. */
-  u32 marquee_track;             /**< The track the marquee was reset for. */
+  cheese_anim_marquee_t
+      subtitle_marquee;      /**< The now-playing subtitle scroller. */
+  cheese_texture_t art;      /**< The current track's cover. */
+  u32 art_track;             /**< The track id the cover belongs to. */
+  b32 art_ready;             /**< A cover has been uploaded. */
+  htils_thread_t art_thread; /**< Background artwork decode thread. */
+  htils_mutex_t art_mutex;   /**< Protects the artwork request handoff. */
+  htils_cond_t art_cond;     /**< Wakes the artwork worker on requests. */
+  b32 art_thread_started;    /**< True when @c art_thread is joinable. */
+  b32 art_stop;              /**< Tells the artwork worker to exit. */
+  u32 art_request_seq;       /**< Latest requested artwork sequence. */
+  u32 art_request_track;     /**< Track id paired with @c art_request_seq. */
+  u32 art_handled_seq;       /**< Last sequence the worker consumed. */
+  b32 art_result_ready;      /**< True while a result is waiting to upload. */
+  u32 art_result_track;      /**< Track id paired with the ready result. */
+  u8 *art_result_pixels;     /**< Worker-owned 512 px RGBA result pixels. */
+  u32 marquee_track;         /**< The track the marquee was reset for. */
   player_track_t tracks[PLAYER_TRACK_MAX]; /**< Scanned tracks. */
-  u32 track_count;               /**< Number of scanned tracks. */
+  u32 track_count;                         /**< Number of scanned tracks. */
   ham_player_t *player;          /**< Player created lazily on first play. */
   u32 opened_track;              /**< Track id currently open in the player. */
   b32 has_opened;                /**< A track is open in the player. */
   b32 ended_handled;             /**< The current track's end was handled. */
   b32 seeking;                   /**< The seek slider is being dragged. */
+  u64 seek_frame;                /**< Last frame sent for the active drag. */
+  b32 seek_frame_valid;          /**< True once @c seek_frame was sent. */
   const cstr *error;             /**< Last player error, or null. */
   u32 queue[PLAYER_TRACK_MAX];   /**< Track ids, in play order. */
   u32 queue_count;               /**< Number of ids in the queue. */
   cheese_drag_reorder_t reorder; /**< The queue's drag-to-reorder state. */
+  i32 queue_press;               /**< Queue row pressed for a click, or -1. */
   cheese_table_t queue_header;   /**< The playlist header's press state. */
   f32 queue_col_x[4];            /**< Playlist column offsets, 0 .. width. */
   f32 queue_widths[3];           /**< Playlist widths the header drag edits. */
@@ -121,17 +147,18 @@ typedef struct {
 /**
  * @brief Initialise the player's state, music directory queue and bindings.
  * @details Creates the bound values, scans `music/` relative to the working
- * directory, probes each supported audio file with ham's decoder, fills the
- * queue with the discovered tracks, and subscribes to `player/track` so
+ * directory, probes each supported audio file with ham's metadata probe, fills
+ * the queue with the discovered tracks, and subscribes to `player/track` so
  * selecting a track opens and starts it.
  *
  * @param p The state to initialise.
+ * @param cheese The cheese instance used to request redraws.
  * @param persistent The app's persistent arena, which owns strings, tracks,
  * the ham player, and animation channels.
  * @param store The frame's value store.
  * @param font The window font.
  */
-void player_init(example_player_t *p, arena_t *persistent,
+void player_init(example_player_t *p, cheese_t *cheese, arena_t *persistent,
                  cheese_state_store_t *store, cheese_font_t *font);
 
 //
@@ -154,9 +181,9 @@ void player_tick(example_player_t *p, f32 dt);
 
 /**
  * @brief Draw one frame of the player.
- * @details The left column carries the spinning vinyl, cover, title, seek bar
- * and transport; the right column switches between the queue, the lyrics, and
- * the track's metadata. Clicking the vinyl opens the now-playing detail.
+ * @details The left column carries the square cover, title, subtitle, seek
+ * bar, and transport; the right column switches between the queue, the lyrics,
+ * and the track's metadata. Clicking the cover opens the now-playing detail.
  *
  * @param cheese The frame's cheese context.
  * @param p The player state.

@@ -1,7 +1,6 @@
 /***********************************/
 
 #include <stdio.h>
-#include <stdlib.h>
 #include <string.h>
 #include <sys/resource.h>
 #include <time.h>
@@ -33,7 +32,8 @@
 #define use_validation false
 #define DEBUG_ARENAS_MAX 8
 
-/** @brief Example application state shared by the event and render callbacks. */
+/** @brief Example application state shared by the event and render callbacks.
+ */
 typedef struct {
   bread_window_t *window;
   butter_t *butter;
@@ -657,7 +657,7 @@ static cheese_app_result_t app_start(cheese_t *cheese, void *userdata) {
       string_from_cstr(state->arena, "/run/current-system/sw/share/X11/fonts/"
                                      "DejaVuSans.ttf"));
 
-  player_init(state->player, state->arena, cheese->store, state->font);
+  player_init(state->player, cheese, state->arena, cheese->store, state->font);
   state->focus_gate = cheese_state_b32(cheese->store, "focus_gate", false);
   return CHEESE_CONTINUE;
 }

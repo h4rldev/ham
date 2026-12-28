@@ -11,19 +11,22 @@
 #include <htils/math.h>
 #include <htils/path.h>
 #include <htils/string.h>
+#include <htils/thread.h>
 
 #include <cheese.h>
+#include <mozzarella.h>
 
 #include "player.h"
 
 /***********************************/
 
-#define PLAYER_ART_SIZE 128
+#define PLAYER_ART_SIZE 512
+#define PLAYER_ART_SOURCE_MAX 4096u
 #define PLAYER_TWO_PI 6.2831853f
 #define PLAYER_MARGIN 32.0f
 #define PLAYER_COLUMN_W 320.0f
 #define PLAYER_COLUMN_GAP 40.0f
-#define PLAYER_DISC_R 148.0f
+#define PLAYER_COVER_SIZE 296.0f
 #define PLAYER_ROW_H 44.0f
 #define PLAYER_CELL_PAD 8.0f
 #define PLAYER_TRANSPORT 52.0f
@@ -110,36 +113,267 @@ static void player_make_art(u8 *out, u32 size, u32 seed) {
 //
 
 /**
+ * @brief Clamp one normalized colour channel to a byte.
+ *
+ * @param v The channel value in 0..255.
+ *
+ * @return The rounded, clamped byte.
+ */
+static u8 player_art_byte(f32 v) {
+  if (v <= 0.0f)
+    return 0;
+  if (v >= 255.0f)
+    return 255;
+  return (u8)(v + 0.5f);
+}
+
+//
+//
+//
+
+/**
+ * @brief Bilinearly resize decoded artwork into the fixed cover texture size.
+ *
+ * @param out The destination RGBA8 buffer, @c size * @c size * 4 bytes.
+ * @param size The destination edge length in pixels.
+ * @param image The decoded source image.
+ */
+static void player_resize_art(u8 *out, u32 size,
+                              const mozzarella_image_t *image) {
+  for (u32 y = 0; y < size; y++) {
+    f32 sy = ((f32)y + 0.5f) * (f32)image->height / (f32)size - 0.5f;
+    i32 y0 = (i32)floorf(sy);
+    f32 fy = sy - (f32)y0;
+    i32 y1 = y0 + 1;
+    if (y0 < 0)
+      y0 = 0;
+    if (y1 < 0)
+      y1 = 0;
+    if (y0 >= (i32)image->height)
+      y0 = (i32)image->height - 1;
+    if (y1 >= (i32)image->height)
+      y1 = (i32)image->height - 1;
+
+    for (u32 x = 0; x < size; x++) {
+      f32 sx = ((f32)x + 0.5f) * (f32)image->width / (f32)size - 0.5f;
+      i32 x0 = (i32)floorf(sx);
+      f32 fx = sx - (f32)x0;
+      i32 x1 = x0 + 1;
+      if (x0 < 0)
+        x0 = 0;
+      if (x1 < 0)
+        x1 = 0;
+      if (x0 >= (i32)image->width)
+        x0 = (i32)image->width - 1;
+      if (x1 >= (i32)image->width)
+        x1 = (i32)image->width - 1;
+
+      const u8 *p00 =
+          image->pixels + ((u64)(u32)y0 * image->width + (u32)x0) * 4;
+      const u8 *p10 =
+          image->pixels + ((u64)(u32)y0 * image->width + (u32)x1) * 4;
+      const u8 *p01 =
+          image->pixels + ((u64)(u32)y1 * image->width + (u32)x0) * 4;
+      const u8 *p11 =
+          image->pixels + ((u64)(u32)y1 * image->width + (u32)x1) * 4;
+      u8 *dest = out + ((u64)y * size + x) * 4;
+
+      for (u32 c = 0; c < 4; c++) {
+        f32 top = (f32)p00[c] + ((f32)p10[c] - (f32)p00[c]) * fx;
+        f32 bottom = (f32)p01[c] + ((f32)p11[c] - (f32)p01[c]) * fx;
+        dest[c] = player_art_byte(top + (bottom - top) * fy);
+      }
+    }
+  }
+}
+
+//
+//
+//
+
+/**
+ * @brief Choose the artwork entry to show for a track.
+ * @details Prefers a front cover and falls back to the first non-empty
+ * attached picture.
+ *
+ * @param meta The probed metadata snapshot.
+ *
+ * @return The chosen artwork entry, or null when none is usable.
+ */
+static const ham_metadata_artwork_t *
+player_pick_artwork(const ham_metadata_t *meta) {
+  const ham_metadata_artwork_t *fallback = null;
+  for (u32 i = 0; i < meta->artwork_count; i++) {
+    const ham_metadata_artwork_t *entry = &meta->artwork[i];
+    if (!entry->bytes || entry->size == 0)
+      continue;
+    if (entry->type == HAM_ARTWORK_FRONT_COVER)
+      return entry;
+    if (!fallback)
+      fallback = entry;
+  }
+
+  return fallback;
+}
+
+//
+//
+//
+
+/**
+ * @brief Build a track's cover into a fixed-size RGBA8 buffer.
+ * @details Probes the track in @p arena, decodes embedded artwork through
+ * mozzarella when present and valid, and falls back to the deterministic
+ * generated cover otherwise.
+ *
+ * @param arena The scratch arena for metadata and decoded pixels.
+ * @param p The player state.
+ * @param track The track id to build art for.
+ * @param out The destination buffer, @c PLAYER_ART_SIZE squared, times 4.
+ */
+static void player_art_build(arena_t *arena, example_player_t *p, u32 track,
+                             u8 *out) {
+  const player_track_t *t = &p->tracks[track];
+  mozzarella_image_t image = {0};
+  if (t->artwork_count > 0) {
+    ham_source_t source;
+    ham_error_t err = {0};
+
+    if (ham_source_init_path(&source, string_to_cstr(t->path), &err)) {
+      ham_metadata_t meta = {0};
+      if (ham_metadata_probe(arena, &source, &meta, &err)) {
+        const ham_metadata_artwork_t *art = player_pick_artwork(&meta);
+        if (art) {
+          mozzarella_metadata_t info = {0};
+          string image_err = {0};
+          /* shortcut: covers above 4096 px fall back to generated art; lift
+           * this when a real library needs larger embedded covers. */
+          if (mozzarella_probe(art->bytes, art->size, &info, &image_err) &&
+              info.width > 0 && info.height > 0 &&
+              info.width <= PLAYER_ART_SOURCE_MAX &&
+              info.height <= PLAYER_ART_SOURCE_MAX)
+            (void)mozzarella_decode(arena, art->bytes, art->size, &image,
+                                    &image_err);
+        }
+      }
+    }
+  }
+
+  if (image.pixels)
+    player_resize_art(out, PLAYER_ART_SIZE, &image);
+  else
+    player_make_art(out, PLAYER_ART_SIZE, t->seed);
+}
+
+//
+//
+//
+
+/**
+ * @brief Decode cover art off the frame thread.
+ * @details Waits for the latest requested track, builds its 512 px RGBA cover
+ * in a private arena, and publishes the pixels until the frame thread consumes
+ * them. Stale requests are skipped instead of decoded twice.
+ *
+ * @param arg The player state.
+ */
+static void player_art_worker(void *arg) {
+  example_player_t *p = (example_player_t *)arg;
+  arena_t *arena = arena_new(MiB(128), MiB(1));
+  if (!arena)
+    return;
+
+  for (;;) {
+    htils_mutex_lock(&p->art_mutex);
+    while (!p->art_stop &&
+           (p->art_request_seq == p->art_handled_seq || p->art_result_ready))
+      htils_cond_wait(&p->art_cond, &p->art_mutex);
+    if (p->art_stop) {
+      htils_mutex_unlock(&p->art_mutex);
+      break;
+    }
+    u32 seq = p->art_request_seq;
+    u32 track = p->art_request_track;
+    htils_mutex_unlock(&p->art_mutex);
+
+    arena_clear(arena);
+    u8 *pixels = arena_alloc(arena, u8, PLAYER_ART_SIZE * PLAYER_ART_SIZE * 4);
+    if (pixels && track < p->track_count)
+      player_art_build(arena, p, track, pixels);
+
+    htils_mutex_lock(&p->art_mutex);
+    p->art_handled_seq = seq;
+    b32 published = pixels && seq == p->art_request_seq && !p->art_stop;
+    if (published) {
+      p->art_result_track = track;
+      p->art_result_pixels = pixels;
+      p->art_result_ready = true;
+    }
+
+    htils_mutex_unlock(&p->art_mutex);
+    if (published)
+      cheese_request_frame(p->cheese);
+  }
+
+  arena_free(arena);
+}
+
+//
+//
+//
+
+/**
  * @brief Upload the current track's cover when it changed.
- * @details The texture is created once and rewritten in place afterwards, so a
- * track change allocates no GPU image. A create that fails leaves `art.id` at
- * 0 and is retried on the next frame rather than latching a blank cover.
+ * @details Requests artwork from the background worker instead of decoding on
+ * the frame thread, consumes a ready cover by copying it into the frame arena
+ * before upload, and updates the fixed 512 px texture in place so a track
+ * change never recreates the GPU texture. The previous cover stays visible
+ * until the new one is ready.
  *
  * @param cheese The frame's cheese context.
  * @param p The player state.
  * @param track The playing catalogue id.
  */
 static void player_art_sync(cheese_t *cheese, example_player_t *p, u32 track) {
-  if (track >= p->track_count)
+  if (track >= p->track_count || !p->art_thread_started)
     return;
   if (p->art_ready && p->art_track == track)
     return;
 
-  u8 *pixels = arena_alloc(cheese->frame_arena, u8,
+  u8 *pixels = null;
+  htils_mutex_lock(&p->art_mutex);
+  if (p->art_result_ready) {
+    if (p->art_result_track == track) {
+      pixels = arena_alloc(cheese->frame_arena, u8,
                            PLAYER_ART_SIZE * PLAYER_ART_SIZE * 4);
+      if (pixels)
+        memcpy(pixels, p->art_result_pixels,
+               PLAYER_ART_SIZE * PLAYER_ART_SIZE * 4);
+    }
+    p->art_result_ready = false;
+    p->art_result_pixels = null;
+    htils_cond_broadcast(&p->art_cond);
+  }
+  if (p->art_request_seq == 0 || p->art_request_track != track) {
+    p->art_request_seq++;
+    p->art_request_track = track;
+    htils_cond_signal(&p->art_cond);
+  }
+  htils_mutex_unlock(&p->art_mutex);
+
   if (!pixels)
     return;
 
-  player_make_art(pixels, PLAYER_ART_SIZE, p->tracks[track].seed);
   if (p->art.id == 0) {
     p->art = cheese_texture_upload(cheese, PLAYER_ART_SIZE, PLAYER_ART_SIZE,
                                    pixels, cheese_texture_filter_linear());
     if (p->art.id == 0)
       return;
-  } else
+  } else {
     cheese_update_texture_region(cheese, p->art, 0, 0, PLAYER_ART_SIZE,
                                  PLAYER_ART_SIZE, pixels,
                                  PLAYER_ART_SIZE * PLAYER_ART_SIZE * 4);
+  }
 
   p->art_track = track;
   p->art_ready = true;
@@ -162,6 +396,24 @@ static void player_time(f64 seconds, cstr *out, u32 cap) {
 
   u32 total = (u32)seconds;
   snprintf(out, cap, "%u:%02u", total / 60u, total % 60u);
+}
+
+//
+//
+//
+
+/**
+ * @brief Format a bit rate as kibit/s, or a dash when unknown.
+ *
+ * @param bit_rate The bit rate in bits per second.
+ * @param out The destination buffer.
+ * @param cap The buffer's capacity in bytes.
+ */
+static void player_bitrate(u32 bit_rate, cstr *out, u32 cap) {
+  if (bit_rate > 0)
+    snprintf(out, cap, "%u kibps", bit_rate >> 10);
+  else
+    snprintf(out, cap, "-");
 }
 
 //
@@ -295,7 +547,7 @@ static b32 player_start_track(example_player_t *p, u32 track) {
  * @param p The player state.
  * @param seconds The target position in seconds.
  *
- * @return True when ham accepted the seek request.
+ * @return True when the target was already requested or ham accepted it.
  */
 static b32 player_seek_seconds(example_player_t *p, f64 seconds) {
   if (!p->player || !p->has_opened)
@@ -308,6 +560,8 @@ static b32 player_seek_seconds(example_player_t *p, f64 seconds) {
   u64 frame = (u64)(seconds * (f64)status.sample_rate);
   if (status.has_duration && frame > status.duration_frames)
     frame = status.duration_frames;
+  if (p->seek_frame_valid && p->seek_frame == frame)
+    return true;
 
   ham_error_t err = {0};
   if (!ham_player_seek(p->player, frame, &err)) {
@@ -315,6 +569,8 @@ static b32 player_seek_seconds(example_player_t *p, f64 seconds) {
     return false;
   }
 
+  p->seek_frame = frame;
+  p->seek_frame_valid = true;
   p->ended_handled = false;
   p->error = null;
   return true;
@@ -732,70 +988,27 @@ static b32 player_transport_button(cheese_t *cheese, example_player_t *p,
 //
 
 /**
- * @brief Draw the spinning vinyl and its cover, and open the detail on a click.
- * @details The disc, its grooves and its sheen lines are pushed through one
- * rotation transform; the cover sits on top, unrotated, inside a circular clip.
- * The click test inverse-maps the pointer through that same rotation.
+ * @brief Draw the square cover and open the detail on a click.
  *
  * @param cheese The frame's cheese context.
  * @param p The player state.
- * @param pal The active palette.
- * @param playing True while the transport is running.
- * @param cx The disc's horizontal centre.
- * @param cy The disc's vertical centre.
- * @param r The disc's radius.
+ * @param x The cover's left edge.
+ * @param y The cover's top edge.
+ * @param size The cover's edge length.
  */
-static void player_draw_disc(cheese_t *cheese, example_player_t *p,
-                             const cheese_theme_t *pal, b32 playing, f32 cx,
-                             f32 cy, f32 r) {
-  if (playing) {
-    p->disc_angle += cheese_delta_time(cheese) * 0.8f;
-    while (p->disc_angle > PLAYER_TWO_PI)
-      p->disc_angle -= PLAYER_TWO_PI;
-  }
-
-  cheese_color_t vinyl =
-      cheese_color_lerp(pal->surface_variant, cheese_color_rgb(0, 0, 0), 0.72f);
-  cheese_color_t sheen = cheese_color_lerp(vinyl, pal->on_surface, 0.12f);
-  cheese_color_t groove = cheese_color_lerp(vinyl, pal->on_surface, 0.05f);
-
-  cheese_transform_t spin =
-      cheese_transform_around(cheese_transform_rotate(p->disc_angle), cx, cy);
-
-  cheese_push_transform(cheese, spin);
-  cheese_draw_arc(cheese, cx, cy, r, 0.0f, PLAYER_TWO_PI, 0.0f, vinyl);
-  cheese_draw_arc(cheese, cx, cy, r - 3.0f, 0.0f, PLAYER_TWO_PI, 2.0f, sheen);
-  for (u32 i = 1; i <= 3; i++)
-    cheese_draw_arc(cheese, cx, cy, r * (0.40f + 0.16f * (f32)i), 0.0f,
-                    PLAYER_TWO_PI, 1.0f, groove);
-  for (u32 i = 0; i < 12; i++) {
-    f32 angle = (f32)i * (PLAYER_TWO_PI / 12.0f);
-    f32 ca = cosf(angle);
-    f32 sa = sinf(angle);
-    cheese_draw_line(cheese, cx + ca * r * 0.52f, cy + sa * r * 0.52f,
-                     cx + ca * r * 0.94f, cy + sa * r * 0.94f, 2.0f, sheen);
-  }
-  cheese_pop_transform(cheese);
-
-  f32 art = r * 0.62f;
-  cheese_style_t cover = {.corner_radius =
-                              cheese_style_radii_uniform(art * 0.5f)};
+static void player_draw_cover(cheese_t *cheese, example_player_t *p, f32 x,
+                              f32 y, f32 size) {
+  cheese_style_t cover = {.corner_radius = cheese_style_radii_uniform(8.0f)};
   cheese_push_style(cheese, cover);
   cheese_image(cheese, null,
                (cheese_semantics_t){.name = "cover", .role = CHEESE_ROLE_IMAGE},
-               cx - art * 0.5f, cy - art * 0.5f, art, art, p->art,
-               CHEESE_FIT_COVER, 0);
+               x, y, size, size, p->art, CHEESE_FIT_COVER, 0);
   cheese_pop_style(cheese);
 
   f32 mx = 0.0f;
   f32 my = 0.0f;
-  f32 lx = 0.0f;
-  f32 ly = 0.0f;
   cheese_mouse_local(cheese, &mx, &my);
-  cheese_transform_point(cheese_transform_inverse(spin), mx, my, &lx, &ly);
-  f32 dx = lx - cx;
-  f32 dy = ly - cy;
-  if (dx * dx + dy * dy <= r * r) {
+  if (mx >= x && mx <= x + size && my >= y && my <= y + size) {
     cheese_cursor_request(cheese, CHEESE_CURSOR_POINTER);
     if (cheese_mouse_pressed(cheese, CHEESE_MOUSE_LEFT))
       cheese_popup_open(cheese, &p->detail);
@@ -832,7 +1045,9 @@ static void player_seek(cheese_t *cheese, example_player_t *p,
 
   b32 active_seek = scope.active && duration > 0.0f && w > 0.0f;
   p->seeking = active_seek;
-  if (active_seek) {
+  if (!active_seek)
+    p->seek_frame_valid = false;
+  else {
     f32 mx = 0.0f;
     f32 my = 0.0f;
     cheese_mouse_local(cheese, &mx, &my);
@@ -875,7 +1090,10 @@ static void player_seek(cheese_t *cheese, example_player_t *p,
 //
 
 /**
- * @brief Draw the lyrics panel, underlining the line the position is inside.
+ * @brief Draw the lyrics panel from the track's metadata text.
+ * @details Splits lyrics on line breaks and draws each line until it would
+ * exceed the panel's height. Falls back to the placeholder label when the
+ * track has no lyrics.
  *
  * @param cheese The frame's cheese context.
  * @param p The player state.
@@ -883,17 +1101,46 @@ static void player_seek(cheese_t *cheese, example_player_t *p,
  * @param x The panel's left edge.
  * @param y The panel's top edge.
  * @param w The panel's width.
+ * @param h The panel's height.
  * @param track The playing catalogue id.
- * @param pos The elapsed position in seconds.
  */
 static void player_draw_lyrics(cheese_t *cheese, example_player_t *p,
                                const cheese_theme_t *pal, f32 x, f32 y, f32 w,
-                               u32 track, f64 pos) {
-  (void)track;
-  (void)pos;
-  string_slice empty = HTILS_STR_SLICE("No lyrics for this track.");
-  cheese_draw_label(cheese, &p->styles.body, x, y, &empty, p->font,
-                    pal->on_surface_variant);
+                               f32 h, u32 track) {
+  const cstr *text = track < p->track_count && p->tracks[track].lyrics
+                         ? string_to_cstr(p->tracks[track].lyrics)
+                         : "";
+  if (text[0] == '\0') {
+    string_slice empty = HTILS_STR_SLICE("No lyrics for this track.");
+    cheese_draw_label(cheese, &p->styles.body, x, y, &empty, p->font,
+                      pal->on_surface_variant);
+    return;
+  }
+
+  const cheese_style_t *lyric = &p->styles.lyric;
+  f32 line_h = cheese_text_line_height(cheese, lyric, p->font);
+  f32 step = line_h + 14.0f;
+  f32 top = y;
+  const cstr *cursor = text;
+  while (*cursor && top + line_h <= y + h) {
+    const cstr *newline = strchr(cursor, '\n');
+    u64 len = newline ? (u64)(newline - cursor) : (u64)strlen(cursor);
+    if (len > 0 && cursor[len - 1u] == '\r')
+      len--;
+
+    if (len > 0) {
+      string_slice line = string_slice_from_cstr((u8 *)cursor, len);
+      cheese_draw_text_box(cheese, lyric, x, top, w, line_h, &line, p->font,
+                           pal->on_surface_variant, CHEESE_ALIGN_START,
+                           CHEESE_ALIGN_START);
+    }
+
+    top += step;
+    if (!newline)
+      break;
+
+    cursor = newline + 1;
+  }
 }
 
 //
@@ -921,19 +1168,38 @@ static void player_draw_info(cheese_t *cheese, example_player_t *p,
   cstr duration[16];
   cstr rate[32];
   cstr channels[16];
+  cstr bitrate[32];
+  cstr artwork[16];
 
   player_time(t->duration, duration, sizeof duration);
   snprintf(rate, sizeof rate, "%u Hz", t->sample_rate);
   snprintf(channels, sizeof channels, "%u", t->channels);
+  player_bitrate(t->bit_rate, bitrate, sizeof(bitrate));
+  snprintf(artwork, sizeof artwork, "%u", t->artwork_count);
 
-  const cstr *labels[] = {"Title",     "Format",   "Sample rate",
-                          "Channels",  "Duration", "Path"};
-  const cstr *values[] = {string_to_cstr(t->title), t->codec, rate,
-                          channels, duration, string_to_cstr(t->path)};
+  const cstr *labels[] = {
+      "Title",   "Artist",      "Album",    "Genre",    "Date",    "Format",
+      "Bitrate", "Sample rate", "Channels", "Duration", "Artwork", "Path",
+  };
+
+  const cstr *values[] = {
+      string_to_cstr(t->title),
+      t->artist ? string_to_cstr(t->artist) : "-",
+      t->album ? string_to_cstr(t->album) : "-",
+      t->genre ? string_to_cstr(t->genre) : "-",
+      t->date ? string_to_cstr(t->date) : "-",
+      t->codec,
+      bitrate,
+      rate,
+      channels,
+      duration,
+      artwork,
+      string_to_cstr(t->path),
+  };
 
   f32 row_h = 34.0f;
 
-  for (u32 i = 0; i < 6; i++) {
+  for (u32 i = 0; i < sizeof(labels) / sizeof(labels[0]); i++) {
     f32 ry = y + (f32)i * row_h;
     if (i > 0)
       cheese_draw_line(cheese, x, ry, x + w, ry, 1.0f,
@@ -957,7 +1223,7 @@ static void player_draw_info(cheese_t *cheese, example_player_t *p,
 
 /**
  * @brief Draw the now-playing detail panel over the dimmed window.
- * @details Opened by clicking the vinyl. Closes on its button, Escape or a
+ * @details Opened by clicking the cover. Closes on its button, Escape or a
  * click outside the panel.
  *
  * @param cheese The frame's cheese context.
@@ -1009,7 +1275,14 @@ static void player_detail_draw(cheese_t *cheese, void *userdata) {
   cstr line[128];
   cstr length[16];
 
-  snprintf(line, sizeof line, "%s - %u Hz", t->codec, t->sample_rate);
+  if (t->artist && t->album)
+    snprintf(line, sizeof line, "%s - %s", string_to_cstr(t->artist),
+             string_to_cstr(t->album));
+  else if (t->artist)
+    snprintf(line, sizeof line, "%s", string_to_cstr(t->artist));
+  else
+    snprintf(line, sizeof line, "%s - %u Hz", t->codec, t->sample_rate);
+
   string_slice line_text = HTILS_STR_SLICE(line);
 
   cheese_push_clip(cheese, tx, ay + title_h + 4.0f, tw, body_h * 2.0f + 4.0f);
@@ -1023,6 +1296,65 @@ static void player_detail_draw(cheese_t *cheese, void *userdata) {
   cheese_draw_text_box(cheese, body, tx, ay + title_h + 4.0f + body_h, tw,
                        body_h, &length_text, p->font, pal->on_surface_variant,
                        CHEESE_ALIGN_START, CHEESE_ALIGN_START);
+  cheese_pop_clip(cheese);
+
+  cstr rate[32];
+  cstr channels[16];
+  cstr bitrate[32];
+  cstr artwork[16];
+  snprintf(rate, sizeof(rate), "%u Hz", t->sample_rate);
+  snprintf(channels, sizeof(channels), "%u", t->channels);
+  player_bitrate(t->bit_rate, bitrate, sizeof(bitrate));
+  snprintf(artwork, sizeof(artwork), "%u", t->artwork_count);
+
+  const cstr *labels[] = {
+      "Genre",       "Date",     "Format",  "Bitrate",
+      "Sample rate", "Channels", "Artwork",
+  };
+
+  const cstr *values[] = {
+      t->genre ? string_to_cstr(t->genre) : "-",
+      t->date ? string_to_cstr(t->date) : "-",
+      t->codec,
+      bitrate,
+      rate,
+      channels,
+      artwork,
+  };
+
+  f32 grid_x = px + 20.0f;
+  f32 grid_y = ay + art + 20.0f;
+  f32 grid_w = pw - 40.0f;
+  f32 col_w = (grid_w - 16.0f) * 0.5f;
+  f32 row_h = 24.0f;
+
+  for (u32 i = 0; i < sizeof(labels) / sizeof(labels[0]); i++) {
+    f32 cx = grid_x + (f32)(i % 2) * (col_w * 16.0f);
+    f32 ry = grid_y + (f32)(i / 2) * row_h;
+
+    string_slice label_view = HTILS_STR_SLICE(labels[i]);
+    string_slice value_view = HTILS_STR_SLICE(values[i]);
+
+    cheese_draw_text_box(cheese, &p->styles.small, cx, ry, 74.0f, row_h,
+                         &label_view, p->font, pal->on_surface_variant,
+                         CHEESE_ALIGN_START, CHEESE_ALIGN_CENTER);
+    cheese_push_clip(cheese, cx + 78.0f, ry, col_w - 78.0f, row_h);
+    cheese_draw_text_box(cheese, body, cx + 78.0f, ry, col_w - 78.0f, row_h,
+                         &value_view, p->font, pal->on_surface,
+                         CHEESE_ALIGN_START, CHEESE_ALIGN_CENTER);
+    cheese_pop_clip(cheese);
+  }
+
+  f32 path_y = grid_y + 3.0f * row_h;
+  string_slice path_label = HTILS_STR_SLICE("Path");
+  string_slice path_value = HTILS_STR_SLICE(string_to_cstr(t->path));
+  cheese_draw_text_box(cheese, &p->styles.small, grid_x, path_y, 74.0f, row_h,
+                       &path_label, p->font, pal->on_surface_variant,
+                       CHEESE_ALIGN_START, CHEESE_ALIGN_CENTER);
+  cheese_push_clip(cheese, grid_x + 78.0f, path_y, grid_w - 78.0f, row_h);
+  cheese_draw_text_box(cheese, body, grid_x + 78.0f, path_y, grid_w - 78.0f,
+                       row_h, &path_value, p->font, pal->on_surface,
+                       CHEESE_ALIGN_START, CHEESE_ALIGN_CENTER);
   cheese_pop_clip(cheese);
 
   const f32 bw = 96.0f;
@@ -1040,6 +1372,50 @@ static void player_detail_draw(cheese_t *cheese, void *userdata) {
   else
     cheese_popup_dismissed(cheese, &p->detail,
                            cheese_rect_from_f32(cheese_rect_f(px, py, pw, ph)));
+}
+
+//
+//
+//
+
+/**
+ * @brief Draw one queue row's position, title and length cells.
+ *
+ * @param cheese The frame's cheese context.
+ * @param p The player state.
+ * @param pal The active palette.
+ * @param index The queue row index.
+ * @param x The row's left edge.
+ * @param y The row's top edge.
+ * @param h The row's height.
+ */
+static void player_queue_cells(cheese_t *cheese, example_player_t *p,
+                               const cheese_theme_t *pal, i32 index, f32 x,
+                               f32 y, f32 h) {
+  u32 track = p->queue[index];
+  const player_track_t *t = &p->tracks[track];
+  b32 current = cheese_state_bind_u32(p->track) == track;
+
+  cstr number[8];
+  snprintf(number, sizeof number, "%02d", index + 1);
+  string_slice number_view = HTILS_STR_SLICE(number);
+  cheese_table_cell(cheese, &p->styles.small, p->queue_col_x, 3, 0, x, y, h,
+                    &number_view, p->font,
+                    current ? pal->primary : pal->on_surface_variant,
+                    CHEESE_ALIGN_START, CHEESE_ALIGN_CENTER);
+
+  string_slice row_title = HTILS_STR_SLICE(string_to_cstr(t->title));
+  cheese_table_cell(cheese, &p->styles.value, p->queue_col_x, 3, 1, x, y, h,
+                    &row_title, p->font,
+                    current ? pal->on_surface : pal->on_surface_variant,
+                    CHEESE_ALIGN_START, CHEESE_ALIGN_CENTER);
+
+  cstr length[16];
+  player_time(t->duration, length, sizeof length);
+  string_slice length_view = HTILS_STR_SLICE(length);
+  cheese_table_cell(cheese, &p->styles.small, p->queue_col_x, 3, 2, x, y, h,
+                    &length_view, p->font, pal->on_surface_variant,
+                    CHEESE_ALIGN_START, CHEESE_ALIGN_CENTER);
 }
 
 //
@@ -1092,28 +1468,7 @@ static void player_queue_row(cheese_t *cheese, cheese_list_row_t *row,
     }
   }
 
-  cstr number[8];
-  snprintf(number, sizeof number, "%02d", index + 1);
-  string_slice number_view = HTILS_STR_SLICE(number);
-  cheese_table_cell(cheese, &p->styles.small, p->queue_col_x, 3, 0, x, y, h,
-                    &number_view, p->font,
-                    current ? pal->primary : pal->on_surface_variant,
-                    CHEESE_ALIGN_START, CHEESE_ALIGN_CENTER);
-
-  const cheese_style_t *title_style = &p->styles.value;
-
-  string_slice row_title = HTILS_STR_SLICE(string_to_cstr(t->title));
-  cheese_table_cell(cheese, title_style, p->queue_col_x, 3, 1, x, y, h,
-                    &row_title, p->font,
-                    current ? pal->on_surface : pal->on_surface_variant,
-                    CHEESE_ALIGN_START, CHEESE_ALIGN_CENTER);
-
-  cstr length[16];
-  player_time(t->duration, length, sizeof length);
-  string_slice length_view = HTILS_STR_SLICE(length);
-  cheese_table_cell(cheese, &p->styles.small, p->queue_col_x, 3, 2, x, y, h,
-                    &length_view, p->font, pal->on_surface_variant,
-                    CHEESE_ALIGN_START, CHEESE_ALIGN_CENTER);
+  player_queue_cells(cheese, p, pal, index, x, y, h);
 }
 
 //
@@ -1241,9 +1596,7 @@ static void player_draw_queue(cheese_t *cheese, example_player_t *p,
       cheese, "player-queue", (cheese_semantics_t){.name = "Queue"}, x,
       y + head_h, list_w, rows_h, cheese_val_state(p->queue_scroll),
       p->queue_count, PLAYER_ROW_H, player_queue_row, p);
-  if (clicked >= 0 && (u32)clicked < p->queue_count)
-    player_play(p, p->queue[clicked]);
-
+  b32 dragged = p->reorder.dragging;
   if (cheese_drag_reorder_frame(cheese, &p->reorder, 8.0f)) {
     u32 from = (u32)p->reorder.move_from;
     u32 to = (u32)p->reorder.move_to;
@@ -1258,10 +1611,42 @@ static void player_draw_queue(cheese_t *cheese, example_player_t *p,
     }
   }
 
+  if (clicked >= 0 && (u32)clicked < p->queue_count)
+    p->queue_press = clicked;
+  else if (p->queue_press >= 0) {
+    if (dragged || p->reorder.dragging)
+      p->queue_press = -1;
+    else if (cheese_mouse_released(cheese, CHEESE_MOUSE_LEFT)) {
+      player_play(p, p->queue[p->queue_press]);
+      p->queue_press = -1;
+    } else if (!p->reorder.down &&
+               cheese_mouse_down(cheese, CHEESE_MOUSE_LEFT)) {
+      p->queue_press = -1;
+    }
+  }
+
   if (p->reorder.dragging) {
     cheese_corners_t round = {6.0f, 6.0f, 6.0f, 6.0f};
     cheese_draw_rect_solid(cheese, round, p->reorder.gap_x, p->reorder.gap_y,
                            p->reorder.gap_w, 3.0f, pal->primary);
+
+    i32 source = p->reorder.source;
+    if (source >= 0 && (u32)source < p->queue_count &&
+        p->queue[source] < p->track_count) {
+      f32 gx = p->reorder.ghost_x;
+      f32 gy = p->reorder.ghost_y;
+      f32 gw = p->reorder.ghost_w;
+      f32 gh = p->reorder.ghost_h;
+      cheese_color_t edge = (pal->primary & 0x00FFFFFFu) | 0xE6000000u;
+      cheese_color_t fill =
+          (cheese_color_lerp(pal->surface_variant, pal->primary, 0.16f) &
+           0x00FFFFFFu) |
+          0xE6000000u;
+      cheese_draw_rect_solid(cheese, round, gx, gy, gw, gh, edge);
+      cheese_draw_rect_solid(cheese, round, gx + 1.0f, gy + 1.0f, gw - 2.0f,
+                             gh - 2.0f, fill);
+      player_queue_cells(cheese, p, pal, source, gx, gy, gh);
+    }
   }
 
   if (overflowing) {
@@ -1280,9 +1665,8 @@ static void player_draw_queue(cheese_t *cheese, example_player_t *p,
 
 /** @brief File extensions accepted by the music scanner. */
 static const cstr *const player_audio_exts[] = {
-    ".aac", ".aif", ".aiff", ".alac", ".ape", ".flac", ".m4a",
-    ".m4b", ".mka", ".mp3", ".mp4", ".oga", ".ogg",  ".opus",
-    ".wav", ".webm", ".wma", ".wv",
+    ".aac", ".aif", ".aiff", ".alac", ".ape",  ".flac", ".m4a",  ".m4b", ".mka",
+    ".mp3", ".mp4", ".oga",  ".ogg",  ".opus", ".wav",  ".webm", ".wma", ".wv",
 };
 
 //
@@ -1334,10 +1718,78 @@ static u32 player_hash_text(const cstr *text) {
 //
 
 /**
+ * @brief Copy one optional metadata string into persistent storage.
+ *
+ * @param persistent The arena that owns the track strings.
+ * @param text The source text, or null.
+ *
+ * @return The copied string, or null when the text is absent or empty.
+ */
+static const string *player_copy_meta(arena_t *persistent, const cstr *text) {
+  if (!text || text[0] == '\0')
+    return null;
+  return string_from_cstr(persistent, text);
+}
+
+//
+//
+//
+
+/**
+ * @brief Join metadata name values with commas into persistent storage.
+ *
+ * @param persistent The arena that owns the track strings.
+ * @param items The values to join, or null.
+ * @param count Number of entries in @p items.
+ *
+ * @return The joined string, or null when no non-empty value exists.
+ */
+static const string *player_join_meta(arena_t *persistent, const cstr **items,
+                                      u32 count) {
+  u64 len = 0;
+  u32 used = 0;
+  for (u32 i = 0; i < count; i++) {
+    const cstr *item = items ? items[i] : null;
+    if (!item || item[0] == '\0')
+      continue;
+    len += (u64)strlen(item) + (used ? 2u : 0u);
+    used++;
+  }
+  if (used == 0)
+    return null;
+
+  char *buffer = arena_alloc(persistent, char, len + 1u);
+  if (!buffer)
+    return null;
+
+  u64 at = 0;
+  used = 0;
+  for (u32 i = 0; i < count; i++) {
+    const cstr *item = items ? items[i] : null;
+    if (!item || item[0] == '\0')
+      continue;
+    if (used++) {
+      buffer[at++] = ',';
+      buffer[at++] = ' ';
+    }
+    u64 item_len = (u64)strlen(item);
+    memcpy(buffer + at, item, item_len);
+    at += item_len;
+  }
+  buffer[at] = '\0';
+  return string_from_cstr(persistent, buffer);
+}
+
+//
+//
+//
+
+/**
  * @brief Scan `music/` for audio files and probe their metadata.
- * @details Uses ham's decoder to verify each candidate and read its codec,
- * sample rate, channel count, and duration. Unsupported or unreadable files
- * are skipped; the resulting tracks are sorted by title.
+ * @details Uses ham's metadata probe to verify each candidate and read its
+ * title, artists, album, genre, date, lyrics, codec, format, and embedded
+ * artwork count. Unsupported or unreadable files are skipped; the resulting
+ * tracks are sorted by title.
  *
  * @param p The player state receiving the tracks.
  * @param persistent The arena that owns the track strings.
@@ -1369,33 +1821,53 @@ static u32 player_scan(example_player_t *p, arena_t *persistent) {
     if (!ham_source_init_path(&source, string_to_cstr(path), &err))
       continue;
 
-    ham_decoder_t *dec = null;
-    ham_stream_info_t info = {0};
-    b32 ok = false;
-    if (ham_decoder_open(&dec, probe, &source, &err)) {
-      ok = ham_decoder_info(dec, &info);
-      ham_decoder_close(dec);
+    ham_metadata_t meta = {0};
+    b32 ok = ham_metadata_probe(probe, &source, &meta, &err);
+    if (!ok || meta.technical.sample_rate == 0) {
+      arena_clear(probe);
+      continue;
     }
-    arena_clear(probe);
-    if (!ok || info.sample_rate == 0)
-      continue;
 
-    const string *title = path_stem(persistent, entries[i].name);
-    if (!title)
+    const string *stem = path_stem(persistent, entries[i].name);
+    if (!stem) {
+      arena_clear(probe);
       continue;
+    }
+
+    const string *title = player_copy_meta(persistent, meta.known.title);
+    const string *artist = player_join_meta(persistent, meta.known.artists,
+                                            meta.known.artist_count);
+    const string *album = player_copy_meta(persistent, meta.known.album);
+    const string *genre =
+        player_join_meta(persistent, meta.known.genres, meta.known.genre_count);
+    const string *date = player_copy_meta(
+        persistent,
+        meta.known.date ? meta.known.date : meta.known.original_date);
+    const string *lyrics = player_copy_meta(persistent, meta.known.lyrics);
+    const cstr *codec = meta.technical.codec && meta.technical.codec[0]
+                            ? meta.technical.codec
+                            : "unknown";
 
     player_track_t *t = &p->tracks[count++];
-    t->title = title;
+    t->title = title ? title : stem;
     t->path = path;
-    t->codec = string_to_cstr(string_from_cstr(
-        persistent, info.codec[0] ? info.codec : "unknown"));
-    t->sample_rate = info.sample_rate;
-    t->channels = info.channels;
-    t->has_duration = info.has_duration;
-    t->duration = info.has_duration
-                      ? (f64)info.duration_frames / (f64)info.sample_rate
+    t->artist = artist;
+    t->album = album;
+    t->genre = genre;
+    t->date = date;
+    t->lyrics = lyrics;
+    t->codec = string_to_cstr(string_from_cstr(persistent, codec));
+    t->sample_rate = meta.technical.sample_rate;
+    t->channels = meta.technical.channels;
+    t->bit_rate = meta.technical.bit_rate;
+    t->artwork_count = meta.artwork_count;
+    t->has_duration = meta.technical.has_duration;
+    t->duration = meta.technical.has_duration
+                      ? (f64)meta.technical.duration_frames /
+                            (f64)meta.technical.sample_rate
                       : 0.0;
     t->seed = player_hash_text(string_to_cstr(path));
+    arena_clear(probe);
   }
 
   arena_free(probe);
@@ -1418,9 +1890,10 @@ static u32 player_scan(example_player_t *p, arena_t *persistent) {
 //
 //
 
-void player_init(example_player_t *p, arena_t *persistent,
+void player_init(example_player_t *p, cheese_t *cheese, arena_t *persistent,
                  cheese_state_store_t *store, cheese_font_t *font) {
   p->persistent = persistent;
+  p->cheese = cheese;
   p->store = store;
   p->font = font;
   p->track = cheese_state_u32(store, "player/track", 0);
@@ -1431,11 +1904,25 @@ void player_init(example_player_t *p, arena_t *persistent,
 
   cheese_anim_state_init(&p->anims, persistent);
   cheese_anim_marquee_init(&p->marquee, 34.0f, 48.0f);
+  cheese_anim_marquee_init(&p->subtitle_marquee, 28.0f, 48.0f);
 
   p->track_count = player_scan(p, persistent);
   p->queue_count = p->track_count;
   for (u32 i = 0; i < p->queue_count; i++)
     p->queue[i] = i;
+  p->queue_press = -1;
+
+  if (htils_mutex_init(&p->art_mutex)) {
+    if (htils_cond_init(&p->art_cond)) {
+      if (htils_thread_start(&p->art_thread, player_art_worker, p))
+        p->art_thread_started = true;
+      else
+        htils_cond_destroy(&p->art_cond);
+    }
+
+    if (!p->art_thread_started)
+      htils_mutex_destroy(&p->art_mutex);
+  }
 
   p->sub_track = cheese_state_subscribe(p->track, player_track_changed, p);
 }
@@ -1450,8 +1937,7 @@ void player_tick(example_player_t *p, f32 dt) {
     return;
 
   u32 track = cheese_state_get_u32(p->track);
-  if (track < p->track_count && status.has_duration &&
-      status.sample_rate > 0) {
+  if (track < p->track_count && status.has_duration && status.sample_rate > 0) {
     p->tracks[track].has_duration = true;
     p->tracks[track].duration =
         (f64)status.duration_frames / (f64)status.sample_rate;
@@ -1484,8 +1970,7 @@ void player_tick(example_player_t *p, f32 dt) {
 
   p->ended_handled = false;
   cheese_state_set_f64(p->position, status.position_seconds);
-  cheese_state_set_b32(p->playing,
-                       status.state == HAM_PLAYER_PLAYING);
+  cheese_state_set_b32(p->playing, status.state == HAM_PLAYER_PLAYING);
 }
 
 void player_draw(cheese_t *cheese, example_player_t *p) {
@@ -1532,11 +2017,11 @@ void player_draw(cheese_t *cheese, example_player_t *p) {
 
   const player_track_t *t = &p->tracks[track];
   f32 left_x = PLAYER_MARGIN;
-  f32 disc_cx = left_x + PLAYER_COLUMN_W * 0.5f;
-  f32 disc_cy = 56.0f + PLAYER_DISC_R;
-  player_draw_disc(cheese, p, pal, playing, disc_cx, disc_cy, PLAYER_DISC_R);
+  f32 cover_x = left_x + (PLAYER_COLUMN_W - PLAYER_COVER_SIZE) * 0.5f;
+  f32 cover_y = 56.0f;
+  player_draw_cover(cheese, p, cover_x, cover_y, PLAYER_COVER_SIZE);
 
-  f32 title_base = disc_cy + PLAYER_DISC_R + 46.0f;
+  f32 title_base = cover_y + PLAYER_COVER_SIZE + 46.0f;
   const cheese_style_t *title_style = &p->styles.title;
 
   string_slice title = HTILS_STR_SLICE(string_to_cstr(t->title));
@@ -1547,6 +2032,7 @@ void player_draw(cheese_t *cheese, example_player_t *p) {
                    title_h + 6.0f);
   if (p->marquee_track != track) {
     cheese_anim_marquee_init(&p->marquee, 34.0f, 48.0f);
+    cheese_anim_marquee_init(&p->subtitle_marquee, 28.0f, 48.0f);
     p->marquee_track = track;
   }
 
@@ -1563,20 +2049,32 @@ void player_draw(cheese_t *cheese, example_player_t *p) {
   cstr subtitle[160];
   if (p->error)
     snprintf(subtitle, sizeof subtitle, "Error: %s", p->error);
+  else if (t->artist && t->album)
+    snprintf(subtitle, sizeof subtitle, "%s - %s", string_to_cstr(t->artist),
+             string_to_cstr(t->album));
+  else if (t->artist)
+    snprintf(subtitle, sizeof subtitle, "%s", string_to_cstr(t->artist));
   else
-    snprintf(subtitle, sizeof subtitle, "%s - %u Hz", t->codec,
-             t->sample_rate);
+    snprintf(subtitle, sizeof subtitle, "%s - %u Hz", t->codec, t->sample_rate);
 
   string_slice subtitle_text = HTILS_STR_SLICE(subtitle);
-  cheese_push_clip(cheese, left_x, title_base + 6.0f, PLAYER_COLUMN_W, meta_h);
-  cheese_draw_text_box(cheese, meta, left_x, title_base + 6.0f, PLAYER_COLUMN_W,
-                       meta_h, &subtitle_text, p->font, pal->on_surface_variant,
-                       CHEESE_ALIGN_START, CHEESE_ALIGN_START);
+  f32 subtitle_top = title_base + 6.0f;
+  f32 subtitle_w = cheese_text_measure(cheese, meta, p->font, &subtitle_text);
+  f32 subtitle_base =
+      subtitle_top + cheese_text_baseline_offset(cheese, meta, p->font);
+  cheese_push_style(cheese, *meta);
+  cheese_push_clip(cheese, left_x, subtitle_top, PLAYER_COLUMN_W, meta_h);
+  cheese_anim_marquee_tick(cheese, &p->subtitle_marquee, subtitle_w,
+                           PLAYER_COLUMN_W);
+  cheese_anim_marquee_draw(cheese, &p->subtitle_marquee, left_x, subtitle_base,
+                           &subtitle_text, p->font, pal->on_surface_variant,
+                           subtitle_w);
   cheese_pop_clip(cheese);
+  cheese_pop_style(cheese);
 
   f32 seek_y = title_base + 44.0f;
-  player_seek(cheese, p, pal, left_x, seek_y, PLAYER_COLUMN_W,
-              (f32)t->duration, pos);
+  player_seek(cheese, p, pal, left_x, seek_y, PLAYER_COLUMN_W, (f32)t->duration,
+              pos);
 
   f32 clock_h = cheese_text_line_height(cheese, &p->styles.small, p->font);
   cstr elapsed[16];
@@ -1645,14 +2143,15 @@ void player_draw(cheese_t *cheese, example_player_t *p) {
                       right_w - pad * 2.0f, panel_h - pad * 2.0f);
   else if (tab == 1)
     player_draw_lyrics(cheese, p, pal, right_x + pad * 2.0f,
-                       panel_y + pad * 2.0f, right_w - pad * 4.0f, track, pos);
+                       panel_y + pad * 2.0f, right_w - pad * 4.0f,
+                       panel_h - pad * 4.0f, track);
   else
     player_draw_info(cheese, p, pal, right_x + pad * 2.0f, panel_y + pad,
                      right_w - pad * 4.0f, track);
 
   if (p->detail.open) {
     f32 pw = 420.0f;
-    f32 ph = 320.0f;
+    f32 ph = 380.0f;
     f32 px = (win_w - pw) * 0.5f;
     f32 py = (win_h - ph) * 0.5f;
     cheese_overlay_modal(cheese, "player-scrim", px, py, pw, ph,
@@ -1665,10 +2164,22 @@ void player_destroy(cheese_t *cheese, example_player_t *p) {
     return;
 
   cheese_state_unsubscribe(p->track, p->sub_track);
+  if (p->art_thread_started) {
+    htils_mutex_lock(&p->art_mutex);
+    p->art_stop = true;
+    htils_cond_broadcast(&p->art_cond);
+    htils_mutex_unlock(&p->art_mutex);
+    htils_thread_join(&p->art_thread);
+    p->art_thread_started = false;
+    htils_cond_destroy(&p->art_cond);
+    htils_mutex_destroy(&p->art_mutex);
+  }
+
   if (p->player) {
     ham_player_destroy(p->player);
     p->player = null;
   }
+
   if (p->art.id != 0) {
     cheese_texture_destroy(cheese, p->art);
     p->art.id = 0;

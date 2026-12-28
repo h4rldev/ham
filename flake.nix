@@ -4,14 +4,15 @@
   inputs = {
     nixpkgs.url = "github:nixos/nixpkgs?ref=nixos-unstable";
     htils.url = "github:h4rldev/htils";
-    cheese.url = "git+https://codeberg.org/h4rl/cheese";
-    bread.url = "git+https://codeberg.org/h4rl/bread";
-    butter.url = "git+https://codeberg.org/h4rl/butter";
-    conjure.url = "git+https://codeberg.org/h4rl/conjure";
+    cheese.url = "github:h4rldev/cheese";
+    bread.url = "github:h4rldev/bread";
+    butter.url = "github:h4rldev/butter";
+    mozzarella.url = "github:h4rldev/mozzarella";
+    conjure.url = "github:h4rldev/conjure";
   };
 
   outputs = {
-    self, nixpkgs, htils, cheese, bread, butter, conjure
+    self, nixpkgs, htils, cheese, bread, butter, mozzarella, conjure
   }: let
     systems = ["x86_64-linux" "aarch64-linux" "aarch64-darwin"];
     forAllSystems = f: nixpkgs.lib.genAttrs systems (system: f (import nixpkgs {inherit system;}));
@@ -73,7 +74,7 @@
               > $out/lib/pkgconfig/ham.pc
 
             cp include/ham.h $out/include
-            cp include/ham/{decode,error,output,player,source,types}.h $out/include/ham
+            cp include/ham/*.h $out/include/ham
 
             runHook postInstall
           '';
@@ -116,6 +117,9 @@
           butter.packages.${pkgs.stdenv.hostPlatform.system}.butter-x11-release
           butter.packages.${pkgs.stdenv.hostPlatform.system}.butter-x11-debug
 
+          mozzarella.packages.${pkgs.stdenv.hostPlatform.system}.mozzarella
+          mozzarella.packages.${pkgs.stdenv.hostPlatform.system}.mozzarella-debug
+          
           vulkan-headers
           vulkan-validation-layers
           vulkan-loader
@@ -135,6 +139,7 @@
           pandoc
           doxygen
           conjure.packages.${pkgs.stdenv.hostPlatform.system}.default
+          rom
         ];
 
         shellHook = ''

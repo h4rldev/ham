@@ -74,6 +74,31 @@ b32 ham_decoder_info(const ham_decoder_t *dec, ham_stream_info_t *out);
 //
 
 /**
+ * @brief Copy the metadata snapshot captured when the decoder opened.
+ *
+ * @details Returns the tags, normalized known fields, technical fields, and
+ * attached artwork recorded from the same demuxer open. The returned struct
+ * borrows strings, arrays, and artwork bytes owned by the decoder's arena;
+ * they stay valid until the decoder's owning arena is freed. Querying does
+ * not touch FFmpeg or block on I/O.
+ *
+ * @pre
+ * - @p dec must be a valid open decoder.
+ * - @p out must be valid and cannot be null.
+ * - Any thread may call this while the decoder is not being modified.
+ *
+ * @param dec The open decoder.
+ * @param out Receives a shallow copy of the metadata snapshot.
+ *
+ * @return True on success, false on a null argument with @p out zeroed.
+ */
+b32 ham_decoder_metadata(const ham_decoder_t *dec, ham_metadata_t *out);
+
+//
+//
+//
+
+/**
  * @brief Decode up to @p max_frames frames into interleaved f32 PCM.
  *
  * @details Returns exactly @p max_frames frames normally, a shorter count

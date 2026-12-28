@@ -113,12 +113,12 @@ i32 ham_output_push(ham_output_t *out, const ham_pcm_t *pcm, ham_error_t *err);
  * @brief Fill a device buffer from the ring, padding underruns with silence.
  *
  * @details Audio callback entry point. Copies up to @p frames interleaved
- * f32 frames from the ring into @p dst at the output channel count and
- * zero-fills the remainder when the ring has fewer frames. Any short pull
- * increments the underrun counter once. The call never waits, locks,
- * allocates, logs, or calls user code, so it is safe for PipeWire's
- * real-time process callback and for a fake process callback in headless
- * tests.
+ * f32 frames from the ring into @p dst at the output channel count, applies
+ * an active flush fade-out or fade-in ramp, and zero-fills the remainder
+ * when the ring has fewer frames. A pull that fills silence increments the
+ * underrun counter once. The call never waits, locks, allocates, logs, or
+ * calls user code, so it is safe for PipeWire's real-time process callback
+ * and for a fake process callback in headless tests.
  *
  * @pre
  * - @p out must be an open output.
@@ -143,9 +143,12 @@ void ham_output_pull(ham_output_t *out, f32 *dst, u32 frames);
  *
  * @details Advances the consumer position to the current producer position so
  * queued frames are skipped; the conversion state and played-frame and
- * underrun counters are kept. Safe against a concurrent pull callback, which
- * observes the flush through its atomic position update. The caller must
- * ensure no producer is inside @ref ham_output_push when flushing.
+ * underrun counters are kept. Pulls fade out from the last emitted frame and
+ * fade the next queued audio in over a short de-click ramp; the fade-out
+ * frames are synthesized and do not count as played frames. Safe against a
+ * concurrent pull callback, which observes the flush through its atomic
+ * position update. The caller must ensure no producer is inside
+ * @ref ham_output_push when flushing.
  *
  * @pre
  * - @p out may be null.

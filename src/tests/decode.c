@@ -105,6 +105,14 @@ int main(void) {
   assert(err.message == null);
 
   ham_decoder_t *dec = null;
+  assert(ham_decoder_open(null, arena, &source, &err) == false);
+  assert(err.message != null);
+  assert(ham_decoder_open(&dec, null, &source, &err) == false);
+  assert(dec == null);
+  assert(err.message != null);
+  assert(ham_decoder_open(&dec, arena, null, &err) == false);
+  assert(dec == null);
+  assert(err.message != null);
   assert(ham_decoder_open(&dec, arena, &source, &err));
   assert(dec != null);
   assert(err.message == null);
@@ -118,6 +126,23 @@ int main(void) {
   assert(info.duration_frames == 16u);
   assert(info.has_duration);
   assert(info.seekable);
+
+  ham_metadata_t metadata = {0};
+  assert(ham_decoder_metadata(null, &metadata) == false);
+  assert(metadata.tags == null);
+  assert(ham_decoder_metadata(dec, null) == false);
+  assert(ham_decoder_metadata(dec, &metadata));
+  assert(metadata.tags != null && metadata.tags->count == 0u);
+  assert(metadata.known.title == null);
+  assert(metadata.artwork == null && metadata.artwork_count == 0u);
+  assert(!metadata.truncated);
+  assert(metadata.technical.sample_rate == info.sample_rate);
+  assert(metadata.technical.channels == info.channels);
+  assert(metadata.technical.duration_frames == info.duration_frames);
+  assert(metadata.technical.has_duration == info.has_duration);
+  assert(metadata.technical.seekable == info.seekable);
+  assert(strcmp(metadata.technical.codec, "pcm_s16le") == 0);
+  assert(strcmp(metadata.technical.container, "wav") == 0);
 
   f32 pcm[16u * 2u];
   assert(ham_decoder_read(dec, pcm, 4, &err) == 4);
@@ -136,8 +161,15 @@ int main(void) {
   assert(err.message != null);
   assert(ham_decoder_read(dec, pcm, HAM_MAX_FRAMES_PER_READ + 1, &err) == -1);
   assert(err.message != null);
+  assert(ham_decoder_info(null, &info) == false);
+  assert(ham_decoder_read(null, pcm, 4, &err) == -1);
+  assert(err.message != null);
+  assert(ham_decoder_read(dec, null, 4, &err) == -1);
+  assert(err.message != null);
 
   u64 actual = 99;
+  assert(ham_decoder_seek(null, 0, &actual, &err) == false);
+  assert(err.message != null);
   assert(ham_decoder_seek(dec, 8, &actual, &err));
   assert(actual == 8);
   assert(err.message == null);
@@ -151,6 +183,11 @@ int main(void) {
 
   assert(ham_decoder_seek(dec, 17, &actual, &err) == false);
   assert(err.message != null);
+
+  ham_metadata_t after_seek = {0};
+  assert(ham_decoder_metadata(dec, &after_seek));
+  assert(after_seek.tags == metadata.tags);
+  assert(after_seek.technical.sample_rate == 8000u);
 
   ham_decoder_close(dec);
 

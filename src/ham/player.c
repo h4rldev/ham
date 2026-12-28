@@ -46,12 +46,15 @@ typedef struct player_cmd {
 /** @brief Private player state behind @ref ham_player_t. */
 struct ham_player {
   arena_t *arena;             /**< Caller arena owning the handle. */
+  arena_t *session;           /**< Per-open arena, cleared on each open. */
   ham_output_t *output;       /**< Owned or borrowed output backend. */
   b32 owns_output;            /**< True when destroy closes @c output. */
   b32 output_started;         /**< True once owned output started. */
   ham_output_format_t format; /**< Output sample rate and channels. */
   ham_decoder_t *decoder;     /**< Open decoder, or null. */
   ham_stream_info_t info;     /**< Stream parameters of @c decoder. */
+  ham_metadata_t metadata;    /**< Snapshot of the open source. */
+  b32 metadata_valid;         /**< True when @c metadata is current. */
   f32 *chunk;                 /**< Preallocated interleaved PCM scratch. */
   u32 chunk_capacity;         /**< Frames in @c chunk. */
 
@@ -698,6 +701,15 @@ b32 ham_player_create(ham_player_t **out, arena_t *arena,
     p->owns_output = true;
   }
 
+  p->session = arena_new(MiB(64), MiB(1));
+  if (!p->session) {
+    if (p->owns_output)
+      ham_output_close(p->output);
+    player_release_primitives(p);
+    ham_error_set(err, "failed to allocate player session arena");
+    return false;
+  }
+
   *out = p;
   return true;
 }
@@ -729,6 +741,8 @@ b32 ham_player_open(ham_player_t *p, const ham_source_t *source,
   p->chunk = null;
   p->chunk_capacity = 0;
   p->info = (ham_stream_info_t){0};
+  p->metadata = (ham_metadata_t){0};
+  p->metadata_valid = false;
   p->anchor_source = 0;
   p->anchor_played = stats.frames_played;
   p->state = HAM_PLAYER_STOPPED;
@@ -737,8 +751,10 @@ b32 ham_player_open(ham_player_t *p, const ham_source_t *source,
   p->cmd_tail = 0;
   htils_mutex_unlock(&p->mutex);
 
+  arena_clear(p->session);
+
   ham_decoder_t *decoder = null;
-  if (!ham_decoder_open(&decoder, p->arena, source, err))
+  if (!ham_decoder_open(&decoder, p->session, source, err))
     return false;
 
   ham_stream_info_t info = {0};
@@ -748,7 +764,14 @@ b32 ham_player_open(ham_player_t *p, const ham_source_t *source,
     return false;
   }
 
-  f32 *chunk = arena_alloc(p->arena, f32,
+  ham_metadata_t metadata = {0};
+  if (!ham_decoder_metadata(decoder, &metadata)) {
+    ham_decoder_close(decoder);
+    ham_error_set(err, "failed to read metadata");
+    return false;
+  }
+
+  f32 *chunk = arena_alloc(p->session, f32,
                            (u64)HAM_PLAYER_CHUNK_FRAMES * (u64)info.channels);
   if (!chunk) {
     ham_decoder_close(decoder);
@@ -759,6 +782,8 @@ b32 ham_player_open(ham_player_t *p, const ham_source_t *source,
   htils_mutex_lock(&p->mutex);
   p->decoder = decoder;
   p->info = info;
+  p->metadata = metadata;
+  p->metadata_valid = true;
   p->chunk = chunk;
   p->chunk_capacity = HAM_PLAYER_CHUNK_FRAMES;
   p->anchor_source = 0;
@@ -774,6 +799,8 @@ b32 ham_player_open(ham_player_t *p, const ham_source_t *source,
     htils_mutex_lock(&p->mutex);
     p->stop_worker = true;
     p->decoder = null;
+    p->metadata = (ham_metadata_t){0};
+    p->metadata_valid = false;
     p->chunk = null;
     htils_mutex_unlock(&p->mutex);
 
@@ -961,6 +988,22 @@ b32 ham_player_state(const ham_player_t *p, ham_player_status_t *status) {
   return true;
 }
 
+b32 ham_player_metadata(const ham_player_t *p, ham_metadata_t *out) {
+  if (!out)
+    return false;
+
+  *out = (ham_metadata_t){0};
+  if (!p)
+    return false;
+
+  htils_mutex_lock(&((ham_player_t *)p)->mutex);
+  b32 valid = p->metadata_valid;
+  if (valid)
+    *out = p->metadata;
+  htils_mutex_unlock(&((ham_player_t *)p)->mutex);
+  return valid;
+}
+
 void ham_player_destroy(ham_player_t *p) {
   if (!p)
     return;
@@ -978,5 +1021,10 @@ void ham_player_destroy(ham_player_t *p) {
   }
 
   p->chunk = null;
+  if (p->session) {
+    arena_free(p->session);
+    p->session = null;
+  }
+
   player_release_primitives(p);
 }

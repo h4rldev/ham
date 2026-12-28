@@ -58,7 +58,9 @@ b32 ham_player_create(ham_player_t **out, arena_t *arena,
  * @ref HAM_PLAYER_STOPPED, position is zero, and the stream parameters are
  * reported through @ref ham_player_state. A provided source's borrowed memory
  * or path must remain valid until the player opens another source or is
- * destroyed.
+ * destroyed. Opening clears the per-open arena, so any snapshot previously
+ * returned by @ref ham_player_metadata is invalid after this call, even when
+ * the open fails.
  *
  * @pre
  * - @p p must be a player created by @ref ham_player_create.
@@ -229,6 +231,37 @@ b32 ham_player_set_volume(ham_player_t *p, f32 volume);
  * @return True on success, false on a null player or status pointer.
  */
 b32 ham_player_state(const ham_player_t *p, ham_player_status_t *status);
+
+//
+//
+//
+
+/**
+ * @brief Copy the metadata snapshot of the currently open source.
+ *
+ * @details Returns the snapshot captured when @ref ham_player_open last
+ * succeeded, without touching the decode thread, output, or FFmpeg. The
+ * returned struct is a shallow copy whose backing strings, arrays, and
+ * artwork bytes are owned by the player and remain valid until the next
+ * @ref ham_player_open call or @ref ham_player_destroy, whichever comes first.
+ * That open releases the previous snapshot's backing storage, whether or not
+ * it succeeds. Returns false when no source is open, including after a failed
+ * open.
+ *
+ * @pre
+ * - @p p may be null when failure is expected.
+ * - @p out must be valid and cannot be null.
+ * - Do not read a previously returned snapshot while another call to this
+ *   function, @ref ham_player_open, or @ref ham_player_destroy is running.
+ * - May be called from any thread while the player exists.
+ *
+ * @param p The player to query.
+ * @param out Receives the snapshot, zeroed on failure.
+ *
+ * @return True when a source is open, false on a null player or no open
+ * source with @p out zeroed.
+ */
+b32 ham_player_metadata(const ham_player_t *p, ham_metadata_t *out);
 
 //
 //
