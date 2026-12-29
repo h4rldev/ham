@@ -4,6 +4,154 @@
 /**
  * @file types.h
  * @brief Shared ham types, limits, and public value structures.
+ *
+ * @details The types in this header connect ham's three layers. Sources are
+ * described by @ref ham_source_t. The constructors
+ * @ref ham_source_init_memory, @ref ham_source_init_path, and
+ * @ref ham_source_init_url only validate and borrow a backing store (memory
+ * bytes, a file path, or an HTTP(S) URL with optional headers and timeout),
+ * so all three behave identically once opened.
+ * @ref ham_decoder_t opens a source, decodes it through FFmpeg, and returns
+ * interleaved f32 PCM frames at the stream's native sample rate and channel
+ * count; @ref ham_pcm_t describes that layout, with each frame holding one
+ * sample per channel and @c frames * @c channels floats in @c samples.
+ * @ref ham_player_t composes a decoder with an output on a worker thread:
+ * @ref ham_player_open consumes the same @ref ham_source_t, transport calls
+ * enqueue commands without blocking, and callers poll
+ * @ref ham_player_status_t instead of pulling PCM. Its state moves through
+ * @ref HAM_PLAYER_STOPPED, @ref HAM_PLAYER_PLAYING, @ref HAM_PLAYER_PAUSED,
+ * @ref HAM_PLAYER_ENDED, and @ref HAM_PLAYER_ERROR; see
+ * @ref ham_player_state.
+ *
+ * A caller-owned arena supplies handles and buffers and must outlive every
+ * handle allocated from it. Synchronous calls return false and fill
+ * @ref ham_error_t when validation, I/O, or decoding fails; after playback
+ * starts, asynchronous failures appear in @ref ham_player_status_t @c error
+ * and move the state to @ref HAM_PLAYER_ERROR.
+ *
+ * @code
+ * #include <stdio.h>
+ * #include <time.h>
+ *
+ * #include <ham.h>
+ * #include <htils/arena.h>
+ *
+ * static void report_error(const cstr *message) {
+ *   fprintf(stderr, "ham: %s\n", message ? message : "unknown error");
+ * }
+ *
+ * static void sleep_ms(u32 ms) {
+ *   struct timespec ts = {.tv_sec = (time_t)(ms / 1000u),
+ *                         .tv_nsec = (long)(ms % 1000u) * 1000000L};
+ *   nanosleep(&ts, null);
+ * }
+ *
+ * int main(void) {
+ *   arena_t *arena = arena_new(MiB(32), MiB(1));
+ *   if (!arena) {
+ *     fprintf(stderr, "could not allocate arena\n");
+ *     return 1;
+ *   }
+ *
+ *   int result = 1;
+ *   ham_error_t err = {0};
+ *
+ *   // Memory and URL sources use the same flow with their init functions.
+ *   ham_source_t source = {0};
+ *   if (!ham_source_init_path(&source, "track.flac", &err)) {
+ *     report_error(err.message);
+ *     goto done;
+ *   }
+ *
+ *   // Decode the source to interleaved f32 PCM frames.
+ *   ham_decoder_t *decoder = null;
+ *   if (!ham_decoder_open(&decoder, arena, &source, &err)) {
+ *     report_error(err.message);
+ *     goto done;
+ *   }
+ *
+ *   ham_stream_info_t info = {0};
+ *   if (!ham_decoder_info(decoder, &info)) {
+ *     report_error("could not read stream information");
+ *     ham_decoder_close(decoder);
+ *     goto done;
+ *   }
+ *
+ *   const u32 max_frames = 1024u;
+ *   f32 *pcm = arena_alloc(arena, f32,
+ *                          (u64)max_frames * (u64)info.channels);
+ *   if (!pcm) {
+ *     fprintf(stderr, "could not allocate PCM buffer\n");
+ *     ham_decoder_close(decoder);
+ *     goto done;
+ *   }
+ *
+ *   for (;;) {
+ *     i32 got = ham_decoder_read(decoder, pcm, max_frames, &err);
+ *     if (got < 0) {
+ *       report_error(err.message);
+ *       ham_decoder_close(decoder);
+ *       goto done;
+ *     }
+ *
+ *     if (got == 0)
+ *       break;
+ *     // pcm holds got frames of interleaved f32 samples.
+ *   }
+ *
+ *   ham_decoder_close(decoder);
+ *
+ *   // Play the same source; the player owns and starts its PipeWire output.
+ *   ham_player_config_t cfg = {
+ *       .format = {.sample_rate = 48000u, .channels = 2u},
+ *   };
+ *
+ *   ham_player_t *player = null;
+ *   if (!ham_player_create(&player, arena, &cfg, &err)) {
+ *     report_error(err.message);
+ *     goto done;
+ *   }
+ *
+ *   if (!ham_player_open(player, &source, &err)) {
+ *     report_error(err.message);
+ *     ham_player_destroy(player);
+ *     goto done;
+ *   }
+ *
+ *   if (!ham_player_play(player, &err)) {
+ *     report_error(err.message);
+ *     ham_player_destroy(player);
+ *     goto done;
+ *   }
+ *
+ *   ham_player_status_t status = {0};
+ *   for (;;) {
+ *     if (!ham_player_state(player, &status)) {
+ *       report_error("could not read player status");
+ *       ham_player_destroy(player);
+ *       goto done;
+ *     }
+ *
+ *     if (status.state == HAM_PLAYER_ERROR) {
+ *       report_error(status.error.message);
+ *       ham_player_destroy(player);
+ *       goto done;
+ *     }
+ *
+ *     if (status.state == HAM_PLAYER_ENDED)
+ *       break;
+ *
+ *     sleep_ms(10u);
+ *   }
+ *
+ *   ham_player_destroy(player);
+ *   result = 0;
+ *
+ * done:
+ *   arena_free(arena);
+ *   return result;
+ * }
+ * @endcode
  */
 
 /***********************************/
