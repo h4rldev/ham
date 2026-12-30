@@ -4,11 +4,11 @@
   inputs = {
     nixpkgs.url = "github:nixos/nixpkgs?ref=nixos-unstable";
     htils.url = "github:h4rldev/htils";
-    cheese.url = "github:h4rldev/cheese";
-    bread.url = "github:h4rldev/bread";
-    butter.url = "github:h4rldev/butter";
-    mozzarella.url = "github:h4rldev/mozzarella";
-    conjure.url = "github:h4rldev/conjure";
+    cheese.url = "git+https://codeberg.org/h4rl/cheese";
+    bread.url = "git+https://codeberg.org/h4rl/bread";
+    butter.url = "git+https://codeberg.org/h4rl/butter";
+    mozzarella.url = "git+https://codeberg.org/h4rl/mozzarella";
+    conjure.url = "git+https://codeberg.org/h4rl/conjure";
   };
 
   outputs = {
