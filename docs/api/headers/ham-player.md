@@ -41,6 +41,10 @@ Threaded player composing the decoder and PipeWire output.
 
   Read a polled snapshot of player state and counters.
 
+- b32 ham_player_metadata (const ham_player_t \*p, ham_metadata_t \*out)
+
+  Copy the metadata snapshot of the currently open source.
+
 - void ham_player_destroy (ham_player_t \*p)
 
   Stop playback and release the decode thread and owned resources.
@@ -104,13 +108,42 @@ Signals and joins the decode thread, closes the decoder, and, when the player ow
 |-----------|-------------|
 | p   | The player to destroy, or null. |
 
+### ham_player_metadata()
+
+`b32 ham_player_metadata (const ham_player_t * p, ham_metadata_t * out)`
+
+Copy the metadata snapshot of the currently open source.
+
+Returns the snapshot captured when ham_player_open last succeeded, without touching the decode thread, output, or FFmpeg. The returned struct is a shallow copy whose backing strings, arrays, and artwork bytes are owned by the player and remain valid until the next ham_player_open call or ham_player_destroy, whichever comes first. That open releases the previous snapshot's backing storage, whether or not it succeeds. Returns false when no source is open, including after a failed open.
+
+**Precondition**
+
+- `p` may be null when failure is expected.
+
+- `out` must be valid and cannot be null.
+
+- Do not read a previously returned snapshot while another call to this function, ham_player_open, or ham_player_destroy is running.
+
+- May be called from any thread while the player exists.
+
+**Parameters**
+
+| Parameter | Description |
+|-----------|-------------|
+| p   | The player to query.                      |
+| out | Receives the snapshot, zeroed on failure. |
+
+**Returns**
+
+True when a source is open, false on a null player or no open source with `out` zeroed.
+
 ### ham_player_open()
 
 `b32 ham_player_open (ham_player_t * p, const ham_source_t * source, ham_error_t * err)`
 
 Open an audio source and start the player's decode thread.
 
-Replaces any previously open source: the prior decode thread is joined and its decoder closed before the new source is probed. On success the decode thread waits for transport commands, state is HAM_PLAYER_STOPPED, position is zero, and the stream parameters are reported through ham_player_state. A provided source's borrowed memory or path must remain valid until the player opens another source or is destroyed.
+Replaces any previously open source: the prior decode thread is joined and its decoder closed before the new source is probed. On success the decode thread waits for transport commands, state is HAM_PLAYER_STOPPED, position is zero, and the stream parameters are reported through ham_player_state. A provided source's borrowed memory or path must remain valid until the player opens another source or is destroyed. Opening clears the per-open arena, so any snapshot previously returned by ham_player_metadata is invalid after this call, even when the open fails.
 
 **Precondition**
 

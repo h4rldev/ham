@@ -3,6 +3,7 @@
 Shared ham types, limits, and public value structures.
 
     #include <htils/basictypes.h>
+    #include <htils/stringmap.h>
 
 ## Data Structures
 
@@ -38,6 +39,30 @@ Shared ham types, limits, and public value structures.
 
   One input source description.
 
+- struct ham_tag_values
+
+  One or more UTF-8 values for a normalized tag header.
+
+- struct ham_metadata_artwork
+
+  One attached or provider-supplied artwork payload.
+
+- struct ham_metadata_known
+
+  Normalized known tags derived from the tag map.
+
+- struct ham_metadata_technical
+
+  Technical fields recorded when a source was probed.
+
+- struct ham_metadata
+
+  Immutable metadata and artwork snapshot for one source.
+
+- struct ham_metadata_result
+
+  One batch probe result.
+
 ## Macros
 
 - \#define HAM_MAX_CHANNELS   32u
@@ -53,6 +78,16 @@ Shared ham types, limits, and public value structures.
 - \#define HAM_SOURCE_URL_MAX   8192u
 
 - \#define HAM_SOURCE_HEADERS_MAX   4096u
+
+- \#define HAM_METADATA_KEY_MAX   128u
+
+- \#define HAM_METADATA_VALUE_MAX   65536u
+
+- \#define HAM_METADATA_TAG_MAX   512u
+
+- \#define HAM_METADATA_ARTWORK_MAX   16u
+
+- \#define HAM_METADATA_SNAPSHOT_MAX   (32u \* 1024u \* 1024u)
 
 ## Typedefs
 
@@ -108,6 +143,34 @@ Shared ham types, limits, and public value structures.
 
   Opaque decoder handle.
 
+- typedef struct ham_tag_values ham_tag_values_t
+
+  One or more UTF-8 values for a normalized tag header.
+
+- typedef enum ham_artwork_type ham_artwork_type_t
+
+  Standard attached-picture types.
+
+- typedef struct ham_metadata_artwork ham_metadata_artwork_t
+
+  One attached or provider-supplied artwork payload.
+
+- typedef struct ham_metadata_known ham_metadata_known_t
+
+  Normalized known tags derived from the tag map.
+
+- typedef struct ham_metadata_technical ham_metadata_technical_t
+
+  Technical fields recorded when a source was probed.
+
+- typedef struct ham_metadata ham_metadata_t
+
+  Immutable metadata and artwork snapshot for one source.
+
+- typedef struct ham_metadata_result ham_metadata_result_t
+
+  One batch probe result.
+
 ## Enumerations
 
 - enum ham_player_state { HAM_PLAYER_STOPPED = 0 , HAM_PLAYER_PLAYING , HAM_PLAYER_PAUSED , HAM_PLAYER_ENDED , HAM_PLAYER_ERROR }
@@ -118,9 +181,141 @@ Shared ham types, limits, and public value structures.
 
   Which backing store a ham_source_t reads from.
 
+- enum ham_artwork_type { HAM_ARTWORK_OTHER , HAM_ARTWORK_ICON_32 , HAM_ARTWORK_ICON_OTHER , HAM_ARTWORK_FRONT_COVER , HAM_ARTWORK_BACK_COVER , HAM_ARTWORK_LEAFLET , HAM_ARTWORK_MEDIA , HAM_ARTWORK_LEAD_ARTIST , HAM_ARTWORK_ARTIST , HAM_ARTWORK_CONDUCTOR , HAM_ARTWORK_BAND , HAM_ARTWORK_COMPOSER , HAM_ARTWORK_LYRICIST , HAM_ARTWORK_RECORDING_LOCATION , HAM_ARTWORK_DURING_RECORDING , HAM_ARTWORK_DURING_PERFORMANCE , HAM_ARTWORK_SCREEN_CAPTURE , HAM_ARTWORK_BRIGHT_FISH , HAM_ARTWORK_ILLUSTRATION , HAM_ARTWORK_BAND_LOGO , HAM_ARTWORK_PUBLISHER_LOGO }
+
+  Standard attached-picture types.
+
 ## Detailed Description
 
 Shared ham types, limits, and public value structures.
+
+The types in this header connect ham's three layers. Sources are described by ham_source_t. The constructors ham_source_init_memory, ham_source_init_path, and ham_source_init_url only validate and borrow a backing store (memory bytes, a file path, or an HTTP(S) URL with optional headers and timeout), so all three behave identically once opened. ham_decoder_t opens a source, decodes it through FFmpeg, and returns interleaved f32 PCM frames at the stream's native sample rate and channel count; ham_pcm_t describes that layout, with each frame holding one sample per channel and `frames` \* `channels` floats in `samples`. ham_player_t composes a decoder with an output on a worker thread: ham_player_open consumes the same ham_source_t, transport calls enqueue commands without blocking, and callers poll ham_player_status_t instead of pulling PCM. Its state moves through HAM_PLAYER_STOPPED, HAM_PLAYER_PLAYING, HAM_PLAYER_PAUSED, HAM_PLAYER_ENDED, and HAM_PLAYER_ERROR; see ham_player_state.
+
+A caller-owned arena supplies handles and buffers and must outlive every handle allocated from it. Synchronous calls return false and fill ham_error_t when validation, I/O, or decoding fails; after playback starts, asynchronous failures appear in ham_player_status_t `error` and move the state to HAM_PLAYER_ERROR.
+
+``` c
+#include <stdio.h>
+#include <time.h>
+
+#include <ham.h>
+#include <htils/arena.h>
+
+static void report_error(const cstr *message) {
+  fprintf(stderr, "ham: %s\n", message ? message : "unknown error");
+}
+
+static void sleep_ms(u32 ms) {
+  struct timespec ts = {.tv_sec = (time_t)(ms / 1000u),
+                        .tv_nsec = (long)(ms % 1000u) * 1000000L};
+  nanosleep(&ts, null);
+}
+
+int main(void) {
+  arena_t *arena = arena_new(MiB(32), MiB(1));
+  if (!arena) {
+    fprintf(stderr, "could not allocate arena\n");
+    return 1;
+  }
+
+  int result = 1;
+  ham_error_t err = {0};
+
+  // Memory and URL sources use the same flow with their init functions.
+  ham_source_t source = {0};
+  if (!ham_source_init_path(&source, "track.flac", &err)) {
+    report_error(err.message);
+    goto done;
+  }
+
+  // Decode the source to interleaved f32 PCM frames.
+  ham_decoder_t *decoder = null;
+  if (!ham_decoder_open(&decoder, arena, &source, &err)) {
+    report_error(err.message);
+    goto done;
+  }
+
+  ham_stream_info_t info = {0};
+  if (!ham_decoder_info(decoder, &info)) {
+    report_error("could not read stream information");
+    ham_decoder_close(decoder);
+    goto done;
+  }
+
+  const u32 max_frames = 1024u;
+  f32 *pcm = arena_alloc(arena, f32,
+                         (u64)max_frames * (u64)info.channels);
+  if (!pcm) {
+    fprintf(stderr, "could not allocate PCM buffer\n");
+    ham_decoder_close(decoder);
+    goto done;
+  }
+
+  for (;;) {
+    i32 got = ham_decoder_read(decoder, pcm, max_frames, &err);
+    if (got < 0) {
+      report_error(err.message);
+      ham_decoder_close(decoder);
+      goto done;
+    }
+
+    if (got == 0)
+      break;
+    // pcm holds got frames of interleaved f32 samples.
+  }
+
+  ham_decoder_close(decoder);
+
+  // Play the same source; the player owns and starts its PipeWire output.
+  ham_player_config_t cfg = {
+      .format = {.sample_rate = 48000u, .channels = 2u},
+  };
+
+  ham_player_t *player = null;
+  if (!ham_player_create(&player, arena, &cfg, &err)) {
+    report_error(err.message);
+    goto done;
+  }
+
+  if (!ham_player_open(player, &source, &err)) {
+    report_error(err.message);
+    ham_player_destroy(player);
+    goto done;
+  }
+
+  if (!ham_player_play(player, &err)) {
+    report_error(err.message);
+    ham_player_destroy(player);
+    goto done;
+  }
+
+  ham_player_status_t status = {0};
+  for (;;) {
+    if (!ham_player_state(player, &status)) {
+      report_error("could not read player status");
+      ham_player_destroy(player);
+      goto done;
+    }
+
+    if (status.state == HAM_PLAYER_ERROR) {
+      report_error(status.error.message);
+      ham_player_destroy(player);
+      goto done;
+    }
+
+    if (status.state == HAM_PLAYER_ENDED)
+      break;
+
+    sleep_ms(10u);
+  }
+
+  ham_player_destroy(player);
+  result = 0;
+
+done:
+  arena_free(arena);
+  return result;
+}
+```
 
 ## Macro Definition Documentation
 
@@ -154,6 +349,36 @@ Largest frame count one ham_decoder_read call may request.
 
 Largest sample rate in Hz ham accepts from a stream or device.
 
+### HAM_METADATA_ARTWORK_MAX
+
+`#define HAM_METADATA_ARTWORK_MAX 16u`
+
+Largest number of artwork entries retained in one metadata snapshot.
+
+### HAM_METADATA_KEY_MAX
+
+`#define HAM_METADATA_KEY_MAX 128u`
+
+Largest normalized tag key in bytes, including the null terminator.
+
+### HAM_METADATA_SNAPSHOT_MAX
+
+`#define HAM_METADATA_SNAPSHOT_MAX (32u * 1024u * 1024u)`
+
+Largest total snapshot bytes for tag text, technical strings, artwork metadata, and artwork bytes.
+
+### HAM_METADATA_TAG_MAX
+
+`#define HAM_METADATA_TAG_MAX 512u`
+
+Largest number of tag values retained in one metadata snapshot.
+
+### HAM_METADATA_VALUE_MAX
+
+`#define HAM_METADATA_VALUE_MAX 65536u`
+
+Largest single tag value or artwork description in bytes, including the null terminator.
+
 ### HAM_SOURCE_HEADERS_MAX
 
 `#define HAM_SOURCE_HEADERS_MAX 4096u`
@@ -167,6 +392,14 @@ Largest custom header string in bytes, including the null terminator.
 Largest URL string in bytes, including the null terminator.
 
 ## Typedef Documentation
+
+### ham_artwork_type_t
+
+`typedef enum ham_artwork_type ham_artwork_type_t`
+
+Standard attached-picture types.
+
+Values follow the ID3v2 and Vorbis picture type numbering.
 
 ### ham_decoder_t
 
@@ -183,6 +416,44 @@ Allocated by ham_decoder_open from the caller's arena and released by ham_decode
 Last error message from a ham call.
 
 The message is a static ASCII string owned by ham and stays valid after the call returns. A null message means no error has been recorded.
+
+### ham_metadata_artwork_t
+
+`typedef struct ham_metadata_artwork ham_metadata_artwork_t`
+
+One attached or provider-supplied artwork payload.
+
+Bytes are the original encoded image; ham does not decode or resize them. Entries are arena-owned and immutable, and index is their zero-based order in the metadata snapshot.
+
+### ham_metadata_known_t
+
+`typedef struct ham_metadata_known ham_metadata_known_t`
+
+Normalized known tags derived from the tag map.
+
+Pointers reference arena-owned strings and arrays in the snapshot. Single-valued fields use the first value of their canonical header; list fields preserve every value of their multi-value header. Numeric and boolean fields are zero or false when absent or unparsable.
+
+### ham_metadata_result_t
+
+`typedef struct ham_metadata_result ham_metadata_result_t`
+
+One batch probe result.
+
+On failure `ok` is false, `error` holds the reason, and `metadata` is zeroed. On success `ok` is true and `metadata` is filled.
+
+### ham_metadata_t
+
+`typedef struct ham_metadata ham_metadata_t`
+
+Immutable metadata and artwork snapshot for one source.
+
+`tags` maps normalized lowercase header names to multi-value lists; common aliases such as albumartist and tracknumber are canonicalized in memory without modifying the source. `known` is normalized from the map. The snapshot owns its strings, arrays, and artwork bytes in an arena; missing tags and artwork are normal empty fields. `truncated` is true when a cap or malformed entry caused metadata to be omitted.
+
+### ham_metadata_technical_t
+
+`typedef struct ham_metadata_technical ham_metadata_technical_t`
+
+Technical fields recorded when a source was probed.
 
 ### ham_output_format_t
 
@@ -264,7 +535,49 @@ Initialize with ham_source_init_memory, ham_source_init_path, or ham_source_init
 
 Stream parameters reported by ham_decoder_info.
 
+### ham_tag_values_t
+
+`typedef struct ham_tag_values ham_tag_values_t`
+
+One or more UTF-8 values for a normalized tag header.
+
+Values are arena-owned and immutable. Multi-value tags keep their source order; the values pointer is null when count is zero.
+
 ## Enumeration Type Documentation
+
+### ham_artwork_type
+
+`enum ham_artwork_type`
+
+Standard attached-picture types.
+
+Values follow the ID3v2 and Vorbis picture type numbering.
+
+**Enumerator**
+
+| Enumerator | Description |
+|------------|-------------|
+| HAM_ARTWORK_OTHER              | Other or unspecified picture. |
+| HAM_ARTWORK_ICON_32            | 32x32 file icon.              |
+| HAM_ARTWORK_ICON_OTHER         | Other file icon.              |
+| HAM_ARTWORK_FRONT_COVER        | Front cover.                  |
+| HAM_ARTWORK_BACK_COVER         | Back cover.                   |
+| HAM_ARTWORK_LEAFLET            | Leaflet page.                 |
+| HAM_ARTWORK_MEDIA              | Media label side.             |
+| HAM_ARTWORK_LEAD_ARTIST        | Lead artist or performer.     |
+| HAM_ARTWORK_ARTIST             | Artist or performer.          |
+| HAM_ARTWORK_CONDUCTOR          | Conductor.                    |
+| HAM_ARTWORK_BAND               | Band or orchestra.            |
+| HAM_ARTWORK_COMPOSER           | Composer.                     |
+| HAM_ARTWORK_LYRICIST           | Lyricist or text writer.      |
+| HAM_ARTWORK_RECORDING_LOCATION | Recording location.           |
+| HAM_ARTWORK_DURING_RECORDING   | Image during recording.       |
+| HAM_ARTWORK_DURING_PERFORMANCE | Image during performance.     |
+| HAM_ARTWORK_SCREEN_CAPTURE     | Video screen capture.         |
+| HAM_ARTWORK_BRIGHT_FISH        | A bright coloured fish.       |
+| HAM_ARTWORK_ILLUSTRATION       | Illustration.                 |
+| HAM_ARTWORK_BAND_LOGO          | Band or artist logotype.      |
+| HAM_ARTWORK_PUBLISHER_LOGO     | Publisher or studio logotype. |
 
 ### ham_player_state
 

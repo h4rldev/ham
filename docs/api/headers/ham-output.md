@@ -71,7 +71,7 @@ Stops the backend if needed and frees the resampler. The handle, ring, and scrat
 
 Discard PCM queued in the output ring without disconnecting.
 
-Advances the consumer position to the current producer position so queued frames are skipped; the conversion state and played-frame and underrun counters are kept. Safe against a concurrent pull callback, which observes the flush through its atomic position update. The caller must ensure no producer is inside ham_output_push when flushing.
+Advances the consumer position to the current producer position so queued frames are skipped; the conversion state and played-frame and underrun counters are kept. Pulls fade out from the last emitted frame and fade the next queued audio in over a short de-click ramp; the fade-out frames are synthesized and do not count as played frames. Safe against a concurrent pull callback, which observes the flush through its atomic position update. The caller must ensure no producer is inside ham_output_push when flushing.
 
 **Precondition**
 
@@ -122,7 +122,7 @@ True on success, false on invalid arguments with `err` set.
 
 Fill a device buffer from the ring, padding underruns with silence.
 
-Audio callback entry point. Copies up to `frames` interleaved f32 frames from the ring into `dst` at the output channel count and zero-fills the remainder when the ring has fewer frames. Any short pull increments the underrun counter once. The call never waits, locks, allocates, logs, or calls user code, so it is safe for PipeWire's real-time process callback and for a fake process callback in headless tests.
+Audio callback entry point. Copies up to `frames` interleaved f32 frames from the ring into `dst` at the output channel count, applies an active flush fade-out or fade-in ramp, and zero-fills the remainder when the ring has fewer frames. A pull that fills silence increments the underrun counter once. The call never waits, locks, allocates, logs, or calls user code, so it is safe for PipeWire's real-time process callback and for a fake process callback in headless tests.
 
 **Precondition**
 

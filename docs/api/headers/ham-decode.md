@@ -17,6 +17,10 @@ FFmpeg-backed audio decoding to interleaved f32 PCM.
 
   Copy the stream parameters recorded when the decoder opened.
 
+- b32 ham_decoder_metadata (const ham_decoder_t \*dec, ham_metadata_t \*out)
+
+  Copy the metadata snapshot captured when the decoder opened.
+
 - i32 ham_decoder_read (ham_decoder_t \*dec, f32 \*pcm, u32 max_frames, ham_error_t \*err)
 
   Decode up to `max_frames` frames into interleaved f32 PCM.
@@ -75,6 +79,33 @@ Fills `out` from the selected audio stream without touching the codec or demuxer
 |-----------|-------------|
 | dec | The open decoder.               |
 | out | Receives the stream parameters. |
+
+**Returns**
+
+True on success, false on a null argument with `out` zeroed.
+
+### ham_decoder_metadata()
+
+`b32 ham_decoder_metadata (const ham_decoder_t * dec, ham_metadata_t * out)`
+
+Copy the metadata snapshot captured when the decoder opened.
+
+Returns the tags, normalized known fields, technical fields, and attached artwork recorded from the same demuxer open. The returned struct borrows strings, arrays, and artwork bytes owned by the decoder's arena; they stay valid until the decoder's owning arena is freed. Querying does not touch FFmpeg or block on I/O.
+
+**Precondition**
+
+- `dec` must be a valid open decoder.
+
+- `out` must be valid and cannot be null.
+
+- Any thread may call this while the decoder is not being modified.
+
+**Parameters**
+
+| Parameter | Description |
+|-----------|-------------|
+| dec | The open decoder.                                 |
+| out | Receives a shallow copy of the metadata snapshot. |
 
 **Returns**
 
