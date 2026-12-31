@@ -176,6 +176,9 @@
 /** Size in bytes of a channel layout name in @ref ham_stream_info_t. */
 #define HAM_CHANNEL_LAYOUT_MAX 32u
 
+/** Largest transform length in samples accepted by @ref ham_fft_create. */
+#define HAM_FFT_MAX_LENGTH 1048576u
+
 /** Largest URL string in bytes, including the null terminator. */
 #define HAM_SOURCE_URL_MAX 8192u
 
@@ -212,6 +215,46 @@
 typedef struct ham_error {
   const cstr *message; /**< Static ASCII error text, or null when unset. */
 } ham_error_t;
+
+//
+//
+//
+
+/**
+ * @brief One complex floating-point value.
+ *
+ * @details Layout matches a pair of @c f32 values, real then imaginary, and
+ * is used by @ref ham_fft_transform for complex inputs, outputs, and real
+ * transform bins.
+ */
+typedef struct ham_complex {
+  f32 re; /**< Real component. */
+  f32 im; /**< Imaginary component. */
+} ham_complex_t;
+
+//
+//
+//
+
+/**
+ * @brief Transform family for @ref ham_fft_create.
+ */
+typedef enum ham_fft_kind {
+  HAM_FFT_COMPLEX, /**< N complex samples in and out. */
+  HAM_FFT_REAL,    /**< N f32 samples and N/2+1 complex bins. */
+} ham_fft_kind_t;
+
+//
+//
+//
+
+/**
+ * @brief Opaque FFT plan handle.
+ *
+ * @details Allocated by @ref ham_fft_create from the caller's arena and
+ * released by @ref ham_fft_close; the transform context stays private.
+ */
+typedef struct ham_fft ham_fft_t;
 
 //
 //

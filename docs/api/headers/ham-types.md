@@ -11,6 +11,10 @@ Shared ham types, limits, and public value structures.
 
   Last error message from a ham call.
 
+- struct ham_complex
+
+  One complex floating-point value.
+
 - struct ham_pcm
 
   Interleaved 32-bit float PCM.
@@ -75,6 +79,8 @@ Shared ham types, limits, and public value structures.
 
 - \#define HAM_CHANNEL_LAYOUT_MAX   32u
 
+- \#define HAM_FFT_MAX_LENGTH   1048576u
+
 - \#define HAM_SOURCE_URL_MAX   8192u
 
 - \#define HAM_SOURCE_HEADERS_MAX   4096u
@@ -94,6 +100,18 @@ Shared ham types, limits, and public value structures.
 - typedef struct ham_error ham_error_t
 
   Last error message from a ham call.
+
+- typedef struct ham_complex ham_complex_t
+
+  One complex floating-point value.
+
+- typedef enum ham_fft_kind ham_fft_kind_t
+
+  Transform family for ham_fft_create.
+
+- typedef struct ham_fft ham_fft_t
+
+  Opaque FFT plan handle.
 
 - typedef struct ham_pcm ham_pcm_t
 
@@ -172,6 +190,10 @@ Shared ham types, limits, and public value structures.
   One batch probe result.
 
 ## Enumerations
+
+- enum ham_fft_kind { HAM_FFT_COMPLEX , HAM_FFT_REAL }
+
+  Transform family for ham_fft_create.
 
 - enum ham_player_state { HAM_PLAYER_STOPPED = 0 , HAM_PLAYER_PLAYING , HAM_PLAYER_PAUSED , HAM_PLAYER_ENDED , HAM_PLAYER_ERROR }
 
@@ -331,6 +353,12 @@ Size in bytes of a channel layout name in ham_stream_info_t.
 
 Size in bytes of a codec name in ham_stream_info_t.
 
+### HAM_FFT_MAX_LENGTH
+
+`#define HAM_FFT_MAX_LENGTH 1048576u`
+
+Largest transform length in samples accepted by ham_fft_create.
+
 ### HAM_MAX_CHANNELS
 
 `#define HAM_MAX_CHANNELS 32u`
@@ -401,6 +429,14 @@ Standard attached-picture types.
 
 Values follow the ID3v2 and Vorbis picture type numbering.
 
+### ham_complex_t
+
+`typedef struct ham_complex ham_complex_t`
+
+One complex floating-point value.
+
+Layout matches a pair of `f32` values, real then imaginary, and is used by ham_fft_transform for complex inputs, outputs, and real transform bins.
+
 ### ham_decoder_t
 
 `typedef struct ham_decoder ham_decoder_t`
@@ -416,6 +452,20 @@ Allocated by ham_decoder_open from the caller's arena and released by ham_decode
 Last error message from a ham call.
 
 The message is a static ASCII string owned by ham and stays valid after the call returns. A null message means no error has been recorded.
+
+### ham_fft_kind_t
+
+`typedef enum ham_fft_kind ham_fft_kind_t`
+
+Transform family for ham_fft_create.
+
+### ham_fft_t
+
+`typedef struct ham_fft ham_fft_t`
+
+Opaque FFT plan handle.
+
+Allocated by ham_fft_create from the caller's arena and released by ham_fft_close; the transform context stays private.
 
 ### ham_metadata_artwork_t
 
@@ -578,6 +628,19 @@ Values follow the ID3v2 and Vorbis picture type numbering.
 | HAM_ARTWORK_ILLUSTRATION       | Illustration.                 |
 | HAM_ARTWORK_BAND_LOGO          | Band or artist logotype.      |
 | HAM_ARTWORK_PUBLISHER_LOGO     | Publisher or studio logotype. |
+
+### ham_fft_kind
+
+`enum ham_fft_kind`
+
+Transform family for ham_fft_create.
+
+**Enumerator**
+
+| Enumerator | Description |
+|------------|-------------|
+| HAM_FFT_COMPLEX | N complex samples in and out.         |
+| HAM_FFT_REAL    | N f32 samples and N/2+1 complex bins. |
 
 ### ham_player_state
 

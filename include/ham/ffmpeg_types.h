@@ -19,12 +19,25 @@
 #include <libavutil/mem.h>
 #include <libavutil/rational.h>
 #include <libavutil/samplefmt.h>
+#include <libavutil/tx.h>
 #include <libswresample/swresample.h>
 
 /***********************************/
 
 /** @brief Alias for @c AVChannelLayout. */
 typedef AVChannelLayout av_channel_layout_t;
+
+/** @brief Alias for @c AVComplexFloat. */
+typedef AVComplexFloat av_complex_float_t;
+
+/** @brief Alias for @c AVTXContext. */
+typedef AVTXContext av_tx_context_t;
+
+/** @brief Alias for @c AVTXType. */
+typedef enum AVTXType av_tx_type_t;
+
+/** @brief Alias for @c av_tx_fn. */
+typedef av_tx_fn av_tx_fn_t;
 
 /** @brief Alias for @c AVIOContext. */
 typedef AVIOContext av_io_context_t;

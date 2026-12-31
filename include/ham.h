@@ -10,6 +10,7 @@
 
 #include <ham/decode.h>
 #include <ham/error.h>
+#include <ham/fft.h>
 #include <ham/metadata.h>
 #include <ham/output.h>
 #include <ham/player.h>

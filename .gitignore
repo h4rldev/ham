@@ -11,6 +11,7 @@ bin
 
 # ham test symlinks
 /decode
+/fft
 /metadata
 /output
 /player
