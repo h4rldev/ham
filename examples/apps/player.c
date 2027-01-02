@@ -761,9 +761,11 @@ static b32 player_ensure_open(example_player_t *p, u32 track) {
 
   ham_error_t err = {0};
   if (!p->player) {
+    arena_clear(p->player_arena);
     u32 crossfade_frames = 0;
     ham_processing_config_t processing =
         player_processing_config(p, out_rate, &crossfade_frames);
+
     ham_player_config_t cfg = {
         .format = {out_rate, out_channels},
         .tap_frames = PLAYER_TAP_FRAMES,
@@ -774,7 +776,7 @@ static b32 player_ensure_open(example_player_t *p, u32 track) {
         .target = player_output_target(p),
     };
 
-    if (!ham_player_create(&p->player, p->persistent, &cfg, &err)) {
+    if (!ham_player_create(&p->player, p->player_arena, &cfg, &err)) {
       p->error = err.message ? err.message : "could not open output";
       cheese_log_warning("ham: %s", p->error);
       return false;
@@ -2898,6 +2900,7 @@ static u32 player_scan(example_player_t *p, arena_t *persistent) {
 void player_init(example_player_t *p, cheese_t *cheese, arena_t *persistent,
                  cheese_state_store_t *store, cheese_font_t *font) {
   p->persistent = persistent;
+  p->player_arena = arena_new(MiB(64), MiB(1));
   p->cheese = cheese;
   p->store = store;
   p->font = font;
@@ -3274,6 +3277,11 @@ void player_destroy(cheese_t *cheese, example_player_t *p) {
   if (p->player) {
     ham_player_destroy(p->player);
     p->player = null;
+  }
+
+  if (p->player_arena) {
+    arena_free(p->player_arena);
+    p->player_arena = null;
   }
 
   if (p->fft) {

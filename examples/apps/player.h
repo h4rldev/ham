@@ -102,7 +102,7 @@ typedef struct {
  * array of track ids, so reordering the queue never changes which track plays.
  */
 typedef struct {
-  arena_t *persistent;         /**< Arena that owns strings and the player. */
+  arena_t *persistent;         /**< Arena that owns strings and app state. */
   cheese_t *cheese;            /**< The cheese instance, for frame wakeups. */
   cheese_state_store_t *store; /**< The frame's value store. */
   cheese_font_t *font;         /**< The window font. */
@@ -155,6 +155,7 @@ typedef struct {
   u32 marquee_track;         /**< The track the marquee was reset for. */
   player_track_t tracks[PLAYER_TRACK_MAX]; /**< Scanned tracks. */
   u32 track_count;                         /**< Number of scanned tracks. */
+  arena_t *player_arena;         /**< Resettable arena that owns the player. */
   ham_player_t *player;          /**< Player created lazily on first play. */
   ham_player_status_t status;    /**< Last polled player snapshot. */
   u32 output_rate;               /**< Output sample rate in Hz. */
@@ -203,7 +204,7 @@ typedef struct {
  * @param p The state to initialise.
  * @param cheese The cheese instance used to request redraws.
  * @param persistent The app's persistent arena, which owns strings, tracks,
- * the ham player, and animation channels.
+ * and animation channels.
  * @param store The frame's value store.
  * @param font The window font.
  */
