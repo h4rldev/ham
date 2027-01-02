@@ -58,14 +58,65 @@ int main(void) {
   assert(ham_output_open(&out, arena, &format, &err));
   assert(out != null && err.message == null);
 
+  assert(!ham_output_set_name(null, "ham-test", "stream", &err));
+  assert(err.message != null);
+  assert(!ham_output_set_name(out, "", "stream", &err));
+  assert(err.message != null);
+  assert(!ham_output_set_name(out, "ham-test", "", &err));
+  assert(err.message != null);
+
+  cstr long_name[HAM_OUTPUT_NAME_MAX + 1u];
+  for (u32 i = 0; i < HAM_OUTPUT_NAME_MAX; i++)
+    long_name[i] = 'x';
+  long_name[HAM_OUTPUT_NAME_MAX] = '\0';
+
+  assert(!ham_output_set_name(out, long_name, "stream", &err));
+  assert(err.message != null);
+  assert(!ham_output_set_name(out, "ham-test", long_name, &err));
+  assert(err.message != null);
+  assert(ham_output_set_name(out, "sandwich", "sandwich playback", &err));
+  assert(err.message == null);
+  assert(ham_output_set_name(out, null, null, &err));
+  assert(err.message == null);
+
+  assert(!ham_output_set_target(null, "sink", &err));
+  assert(err.message != null);
+  assert(!ham_output_set_target(out, long_name, &err));
+  assert(err.message != null);
+  assert(ham_output_set_target(out, "alsa_output.test", &err));
+  assert(err.message == null);
+  assert(ham_output_set_target(out, "", &err));
+  assert(err.message == null);
+  assert(ham_output_set_target(out, null, &err));
+  assert(err.message == null);
+
+  assert(!ham_output_switch(null, "ham-switch", "switch", "sink", &err));
+  assert(err.message != null);
+  assert(!ham_output_switch(out, "ham-switch", "switch", "sink", &err));
+  assert(err.message != null);
+  assert(ham_output_set_name(out, "ham-test", "stream", &err));
+
   ham_output_stats_t stats = {0};
   assert(ham_output_stats(out, &stats));
   assert(stats.sample_rate == 8000u && stats.channels == 2u);
   assert(stats.queued_frames == 0);
   assert(stats.frames_played == 0 && stats.underruns == 0);
+  assert(stats.latency_frames == 0 && stats.measured_latency_frames == 0 &&
+         stats.latency_offset_frames == 0);
   assert(!ham_output_stats(null, &stats));
   assert(stats.sample_rate == 0);
   assert(!ham_output_stats(out, null));
+
+  assert(!ham_output_set_latency_offset(null, 4));
+  assert(ham_output_set_latency_offset(out, 12));
+  assert(ham_output_stats(out, &stats));
+  assert(stats.latency_offset_frames == 12 &&
+         stats.measured_latency_frames == 0 && stats.latency_frames == 12);
+  assert(ham_output_set_latency_offset(out, -5));
+  assert(ham_output_stats(out, &stats));
+  assert(stats.latency_offset_frames == -5 &&
+         stats.measured_latency_frames == 0 && stats.latency_frames == 0);
+  assert(ham_output_set_latency_offset(out, 0));
 
   f32 input[8] = {1.0f, -1.0f, 0.5f, -0.5f, 0.0f, 0.25f, -0.25f, 2.0f};
   ham_pcm_t pcm = {
@@ -175,6 +226,22 @@ int main(void) {
   assert(stats.queued_frames == 0);
   assert(stats.underruns == 2);
 
+  assert(!ham_output_set_volume(null, 0.5f));
+  assert(!ham_output_set_volume(out, -0.1f));
+  assert(!ham_output_set_volume(out, 1.1f));
+  pcm = (ham_pcm_t){
+      .samples = input,
+      .frames = 4,
+      .channels = 2,
+      .sample_rate = 8000,
+  };
+  assert(ham_output_push(out, &pcm, &err) == 4);
+  assert(ham_output_set_volume(out, 0.5f));
+  ham_output_pull(out, pulled, 4);
+  for (u32 i = 0; i < 8; i++)
+    assert(pulled[i] == input[i] * 0.5f);
+  assert(ham_output_set_volume(out, 1.0f));
+
   f32 mono[8] = {0.25f, 0.25f, 0.25f, 0.25f, 0.25f, 0.25f, 0.25f, 0.25f};
   pcm = (ham_pcm_t){
       .samples = mono,
@@ -271,11 +338,32 @@ int main(void) {
   assert(stats.frames_played == played + fade_frames + 1u);
   assert(stats.underruns == underruns);
 
+  assert(!ham_output_set_paused(null, true, &err));
+  assert(err.message != null);
+  assert(ham_output_set_paused(out, true, &err));
+  u64 paused_underruns = stats.underruns;
+  f32 paused_pcm[8] = {0};
+  ham_output_pull(out, paused_pcm, 4);
+  assert(ham_output_stats(out, &stats));
+  assert(stats.underruns == paused_underruns);
+  assert(ham_output_set_paused(out, true, &err));
+  assert(ham_output_set_paused(out, false, &err));
+  ham_output_pull(out, paused_pcm, 4);
+  assert(ham_output_stats(out, &stats));
+  assert(stats.underruns == paused_underruns + 1u);
+
   ham_output_stop(out);
   ham_output_stop(out);
   ham_output_close(out);
   ham_output_close(null);
   ham_output_stop(null);
+
+  ham_sink_list_t sinks = {.items = (ham_sink_t *)&sinks, .count = 9};
+  assert(!ham_output_query_sinks(null, &sinks, &err));
+  assert(err.message != null);
+  assert(sinks.items == null && sinks.count == 0);
+  assert(!ham_output_query_sinks(arena, null, &err));
+  assert(err.message != null);
 
   return 0;
 }

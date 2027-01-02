@@ -529,6 +529,7 @@ static void event_callback(bread_event_t *event, void *userdata) {
  * @return Input snapshot for the frame.
  */
 static cheese_input_t build_input(app_state_t *state, b32 render) {
+  state->key_mods = cheese_mods(state->window);
   cheese_input_t input = {
       .mouse_x = state->mouse_x,
       .mouse_y = state->mouse_y,

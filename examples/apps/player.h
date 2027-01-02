@@ -11,11 +11,24 @@
 #include <ham.h>
 
 #include "../animations.h"
+#include "ham/types.h"
 
 /***********************************/
 
 /** @brief How many audio files the player can list. */
 #define PLAYER_TRACK_MAX 128
+
+/** @brief Style class of the output configuration fields. */
+#define PLAYER_OUTPUT_CLASS "player-output-field"
+
+/** @brief Tap ring capacity in output frames. */
+#define PLAYER_TAP_FRAMES 2048u
+
+/** @brief Real transform length for the spectrum view. */
+#define PLAYER_FFT_SIZE 1024u
+
+/** @brief Number of spectrum bars drawn by the scope view. */
+#define PLAYER_SPECTRUM_BARS 32u
 
 //
 //
@@ -49,6 +62,7 @@ typedef struct {
   cheese_style_t tabs;          /**< Tab bar class. */
   cheese_style_t queue_list;    /**< Queue list class. */
   cheese_style_t queue_head;    /**< Queue header divider class. */
+  cheese_style_t output_field;  /**< Output configuration field class. */
 } example_player_styles_t;
 
 //
@@ -88,16 +102,39 @@ typedef struct {
  * array of track ids, so reordering the queue never changes which track plays.
  */
 typedef struct {
-  arena_t *persistent;           /**< Arena that owns strings and the player. */
-  cheese_t *cheese;              /**< The cheese instance, for frame wakeups. */
-  cheese_state_store_t *store;   /**< The frame's value store. */
-  cheese_font_t *font;           /**< The window font. */
-  cheese_state_t *track;         /**< `player/track`, the track id. */
-  cheese_state_t *position;      /**< `player/position`, seconds elapsed. */
-  cheese_state_t *playing;       /**< `player/playing`, the transport latch. */
+  arena_t *persistent;         /**< Arena that owns strings and the player. */
+  cheese_t *cheese;            /**< The cheese instance, for frame wakeups. */
+  cheese_state_store_t *store; /**< The frame's value store. */
+  cheese_font_t *font;         /**< The window font. */
+  cheese_state_t *track;       /**< `player/track`, the track id. */
+  cheese_state_t *position;    /**< `player/position`, seconds elapsed. */
+  cheese_state_t *playing;     /**< `player/playing`, the transport latch. */
+  cheese_state_t *volume;      /**< `player/volume`, linear gain 0..1. */
+  cheese_state_t *latency_offset; /**< `player/latency_ms`, milliseconds. */
+  cheese_state_t *latency_auto;   /**< `player/latency/auto`, auto toggle. */
+  cheese_state_t *latency_input;  /**< `player/latency/input`, text field. */
+  cheese_state_t *pregain;    /**< `player/pregain`, normalized -24..24 dB. */
+  cheese_state_t *replaygain; /**< `player/replaygain`, mode 0..2. */
+  cheese_state_t *prevent_clipping; /**< `player/clipping`, clip guard. */
+  cheese_state_t *crossfade;     /**< `player/crossfade`, normalized 0..5 s. */
   cheese_state_t *queue_scroll;  /**< `player/queue/scroll`, queue offset. */
   cheese_state_t *tab;           /**< `player/tab`, the selected panel. */
-  cheese_anim_state_t anims;     /**< Transport hover channels. */
+  cheese_state_t *output_app;    /**< `player/output/app`, app name text. */
+  cheese_state_t *output_stream; /**< `player/output/stream`, stream text. */
+  cheese_state_t
+      *output_target_index; /**< `player/output/target`, sink index. */
+  cheese_text_input_t output_app_state;    /**< App name field state. */
+  cheese_text_input_t output_stream_state; /**< Stream name field state. */
+  cheese_text_input_t latency_input_state; /**< Latency field state. */
+  cheese_popup_t output_target_popup;      /**< Target sink dropdown state. */
+  cheese_popup_t replaygain_popup;         /**< ReplayGain dropdown state. */
+  ham_sink_list_t sinks;                   /**< Queried PipeWire sinks. */
+  cstr output_message[512];     /**< Last output switch result text. */
+  b32 output_message_error;     /**< True when @c output_message is an error. */
+  cstr processing_message[256]; /**< Last processing apply result text. */
+  b32 processing_message_error; /**< True when @c processing_message is an
+                                   error. */
+  cheese_anim_state_t anims;    /**< Transport hover channels. */
   cheese_anim_marquee_t marquee; /**< The now-playing title scroller. */
   cheese_anim_marquee_t
       subtitle_marquee;      /**< The now-playing subtitle scroller. */
@@ -119,20 +156,32 @@ typedef struct {
   player_track_t tracks[PLAYER_TRACK_MAX]; /**< Scanned tracks. */
   u32 track_count;                         /**< Number of scanned tracks. */
   ham_player_t *player;          /**< Player created lazily on first play. */
+  ham_player_status_t status;    /**< Last polled player snapshot. */
+  u32 output_rate;               /**< Output sample rate in Hz. */
+  u32 output_channels;           /**< Output channel count. */
   u32 opened_track;              /**< Track id currently open in the player. */
   b32 has_opened;                /**< A track is open in the player. */
   b32 ended_handled;             /**< The current track's end was handled. */
   b32 seeking;                   /**< The seek slider is being dragged. */
   u64 seek_frame;                /**< Last frame sent for the active drag. */
   b32 seek_frame_valid;          /**< True once @c seek_frame was sent. */
-  const cstr *error;             /**< Last player error, or null. */
-  u32 queue[PLAYER_TRACK_MAX];   /**< Track ids, in play order. */
-  u32 queue_count;               /**< Number of ids in the queue. */
-  cheese_drag_reorder_t reorder; /**< The queue's drag-to-reorder state. */
-  i32 queue_press;               /**< Queue row pressed for a click, or -1. */
-  cheese_table_t queue_header;   /**< The playlist header's press state. */
-  f32 queue_col_x[4];            /**< Playlist column offsets, 0 .. width. */
-  f32 queue_widths[3];           /**< Playlist widths the header drag edits. */
+  u32 next_track;                /**< Queued next catalogue id. */
+  b32 next_queued;               /**< True while a next track is queued. */
+  u64 last_position;             /**< Previous native position in frames. */
+  b32 suppress_track_restart;    /**< True during a gapless track switch. */
+  ham_fft_t *fft;                /**< Real FFT plan for the scope view. */
+  f32 *tap_scratch;              /**< Interleaved tap read buffer. */
+  f32 fft_mono[PLAYER_FFT_SIZE]; /**< Windowed mono transform input. */
+  ham_complex_t fft_bins[PLAYER_FFT_SIZE / 2u + 1u]; /**< FFT output bins. */
+  f32 spectrum[PLAYER_SPECTRUM_BARS]; /**< Smoothed bar magnitudes. */
+  const cstr *error;                  /**< Last player error, or null. */
+  u32 queue[PLAYER_TRACK_MAX];        /**< Track ids, in play order. */
+  u32 queue_count;                    /**< Number of ids in the queue. */
+  cheese_drag_reorder_t reorder;      /**< The queue's drag-to-reorder state. */
+  i32 queue_press;             /**< Queue row pressed for a click, or -1. */
+  cheese_table_t queue_header; /**< The playlist header's press state. */
+  f32 queue_col_x[4];          /**< Playlist column offsets, 0 .. width. */
+  f32 queue_widths[3];         /**< Playlist widths the header drag edits. */
   f32 queue_fit_w;       /**< Playlist width the columns were fitted to. */
   cheese_tooltip_t tip;  /**< The transport tooltip. */
   cheese_popup_t detail; /**< The now-playing detail popup. */
@@ -183,7 +232,8 @@ void player_tick(example_player_t *p, f32 dt);
  * @brief Draw one frame of the player.
  * @details The left column carries the square cover, title, subtitle, seek
  * bar, and transport; the right column switches between the queue, the lyrics,
- * and the track's metadata. Clicking the cover opens the now-playing detail.
+ * the track's metadata, and the PipeWire output controls. Clicking the cover
+ * opens the now-playing detail.
  *
  * @param cheese The frame's cheese context.
  * @param p The player state.

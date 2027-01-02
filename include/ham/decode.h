@@ -18,7 +18,6 @@
 
 /**
  * @brief Open a source and prepare an audio decoder.
- *
  * @details Opens the source through libavformat, selects the best audio
  * stream, validates its sample rate and channel count against ham's caps,
  * initializes the codec and the libswresample converter to interleaved f32 at
@@ -52,7 +51,6 @@ b32 ham_decoder_open(ham_decoder_t **out, arena_t *arena,
 
 /**
  * @brief Copy the stream parameters recorded when the decoder opened.
- *
  * @details Fills @p out from the selected audio stream without touching the
  * codec or demuxer. The codec and channel layout names are null-terminated
  * copies owned by @p out.
@@ -75,7 +73,6 @@ b32 ham_decoder_info(const ham_decoder_t *dec, ham_stream_info_t *out);
 
 /**
  * @brief Copy the metadata snapshot captured when the decoder opened.
- *
  * @details Returns the tags, normalized known fields, technical fields, and
  * attached artwork recorded from the same demuxer open. The returned struct
  * borrows strings, arrays, and artwork bytes owned by the decoder's arena;
@@ -100,7 +97,6 @@ b32 ham_decoder_metadata(const ham_decoder_t *dec, ham_metadata_t *out);
 
 /**
  * @brief Decode up to @p max_frames frames into interleaved f32 PCM.
- *
  * @details Returns exactly @p max_frames frames normally, a shorter count
  * only at EOF, or a negative value on error. Audio is at the stream's native
  * sample rate and channel count, converted to interleaved f32. At most one
@@ -131,7 +127,6 @@ i32 ham_decoder_read(ham_decoder_t *dec, f32 *pcm, u32 max_frames,
 
 /**
  * @brief Seek to a frame at the stream's native sample rate.
- *
  * @details Flushes the demuxer, codec, resampler, and any pending converted
  * frame, then seeks backward to the keyframe at or before @p frame and decodes
  * forward until the returned position is reached, discarding leading frames
@@ -161,7 +156,6 @@ b32 ham_decoder_seek(ham_decoder_t *dec, u64 frame, u64 *actual_frame,
 
 /**
  * @brief Release a decoder's FFmpeg state and internal buffers.
- *
  * @details Frees the demuxer, codec context, resampler, packet, frame, custom
  * I/O context, and the internal converted frame buffer. The handle itself
  * stays allocated in the caller's arena and must not be used afterward.

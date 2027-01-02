@@ -24,13 +24,19 @@ Polled player snapshot.
 
 - u64 underruns
 
+- u64 output_latency_frames
+
+- u64 output_measured_latency_frames
+
+- i32 output_latency_offset_frames
+
 - ham_error_t error
 
 ## Detailed Description
 
 Polled player snapshot.
 
-`position_frames` and `duration_frames` are in the stream's native sample-rate frames. `position_seconds` is derived from the native sample rate. Underruns come from the output backend and include silence pulled while the output ring was empty.
+`position_frames` and `duration_frames` are in the stream's native sample-rate frames. `position_seconds` is derived from the native sample rate. Underruns come from the output backend and include silence pulled while the output ring was empty. `output_latency_frames` is the effective playback latency of the output in output-format frames, including `output_latency_offset_frames`, and clamped to zero. `output_measured_latency_frames` is the measured PipeWire latency in output-format frames before the manual offset.
 
 ## Field Documentation
 
@@ -57,6 +63,24 @@ Last decode or transport error, or null.
 `b32 ham_player_status::has_duration`
 
 True when `duration_frames` is valid.
+
+### output_latency_frames
+
+`u64 ham_player_status::output_latency_frames`
+
+Effective output latency in output frames.
+
+### output_latency_offset_frames
+
+`i32 ham_player_status::output_latency_offset_frames`
+
+Manual output latency offset in output frames.
+
+### output_measured_latency_frames
+
+`u64 ham_player_status::output_measured_latency_frames`
+
+Measured output latency in output frames, before the manual offset.
 
 ### position_frames
 

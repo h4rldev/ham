@@ -2,6 +2,7 @@
 
 #include <math.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 #include <strings.h>
 
@@ -31,6 +32,12 @@
 #define PLAYER_CELL_PAD 8.0f
 #define PLAYER_TRANSPORT 52.0f
 #define PLAYER_RTL_WEIGHT 500.0f
+#define PLAYER_LATENCY_MAX_MS 100
+#define PLAYER_LATENCY_AUTO_EPS_MS 0.1f
+#define PLAYER_PREGAIN_MIN_DB -24.0f
+#define PLAYER_PREGAIN_MAX_DB 24.0f
+#define PLAYER_CROSSFADE_MAX_MS 5000.0f
+#define PLAYER_SPECTRUM_MIN_DB -60.0f
 
 /** @brief The transport glyph a button draws. */
 typedef enum {
@@ -441,6 +448,82 @@ static i32 player_queue_index(const example_player_t *p, u32 track) {
 //
 
 /**
+ * @brief Queue the next queue entry for gapless handoff.
+ * @details Wraps at the end of the queue and ignores a busy next slot; the
+ * source path stays valid because the app-owned track path outlives the player.
+ *
+ * @param p The player state.
+ */
+static void player_queue_next(example_player_t *p) {
+  if (p->next_queued)
+    return;
+  if (!p->player || !p->has_opened || p->queue_count == 0)
+    return;
+
+  i32 at = player_queue_index(p, p->opened_track);
+  if (at < 0)
+    at = 0;
+
+  u32 next = p->queue[(u32)((at + 1) % (i32)p->queue_count)];
+  if (next >= p->track_count)
+    return;
+
+  ham_source_t source;
+  ham_error_t err = {0};
+  if (!ham_source_init_path(&source, string_to_cstr(p->tracks[next].path),
+                            &err))
+    return;
+
+  if (ham_player_set_next(p->player, &source, &err)) {
+    p->next_track = next;
+    p->next_queued = true;
+  } else if (err.message) {
+    p->error = err.message;
+    cheese_log_warning("ham: %s", p->error);
+  }
+}
+
+//
+//
+//
+
+/**
+ * @brief Read the configured processing and cross-fade settings.
+ *
+ * @param p The player state.
+ * @param rate Output sample rate used to convert cross-fade milliseconds.
+ *
+ * @return Resolved create-time player processing configuration.
+ */
+static ham_processing_config_t
+player_processing_config(const example_player_t *p, u32 rate,
+                         u32 *crossfade_frames) {
+  f32 pregain = f32_clamp(cheese_state_get_f32(p->pregain), 0.0f, 1.0f);
+  i32 mode = cheese_state_get_i32(p->replaygain);
+  mode = mode < 0 ? 0 : (mode > 2 ? 2 : mode);
+  f32 fade = f32_clamp(cheese_state_get_f32(p->crossfade), 0.0f, 1.0f) *
+             PLAYER_CROSSFADE_MAX_MS;
+
+  if (crossfade_frames) {
+    f32 frames = fade * (f32)rate / 1000.0f;
+    if (frames > (f32)HAM_MAX_CROSSFADE_FRAMES)
+      frames = (f32)HAM_MAX_CROSSFADE_FRAMES;
+    *crossfade_frames = (u32)lroundf(frames);
+  }
+
+  return (ham_processing_config_t){
+      .pregain_db = PLAYER_PREGAIN_MIN_DB +
+                    pregain * (PLAYER_PREGAIN_MAX_DB - PLAYER_PREGAIN_MIN_DB),
+      .replaygain = (ham_replaygain_mode_t)mode,
+      .prevent_clipping = cheese_state_get_b32(p->prevent_clipping),
+  };
+}
+
+//
+//
+//
+
+/**
  * @brief Start a catalogue entry, which the track subscription turns into a
  * fresh position and a running transport.
  *
@@ -449,6 +532,184 @@ static i32 player_queue_index(const example_player_t *p, u32 track) {
  */
 static void player_play(example_player_t *p, u32 track) {
   cheese_state_set_u32(p->track, track);
+}
+
+//
+//
+//
+
+/**
+ * @brief Return a non-empty output state string, or null for the default.
+ *
+ * @param state The bound output string value, or null.
+ *
+ * @return The non-empty string, or null when absent or empty.
+ */
+static const cstr *player_output_value(const cheese_state_t *state) {
+  const cstr *value = state ? cheese_state_get_str(state) : null;
+  return value && value[0] != '\0' ? value : null;
+}
+
+//
+//
+//
+
+/**
+ * @brief Resolve the selected target sink dropdown entry.
+ *
+ * @param p The player state.
+ *
+ * @return The selected sink node name, or null for the default sink.
+ */
+static const cstr *player_output_target(const example_player_t *p) {
+  i32 index =
+      p->output_target_index ? cheese_state_get_i32(p->output_target_index) : 0;
+  if (index <= 0 || (u32)index > p->sinks.count)
+    return null;
+
+  return p->sinks.items[index - 1].name;
+}
+
+//
+//
+//
+
+/**
+ * @brief Store and apply the linear output volume to the live player.
+ *
+ * @param p The player state.
+ * @param volume Linear gain in @c 0.0f..1.0f.
+ */
+static void player_set_volume(example_player_t *p, f32 volume) {
+  volume = htils_min(1.0f, htils_max(0.0f, volume));
+  cheese_state_set_f32(p->volume, volume);
+  if (p->player)
+    (void)ham_player_set_volume(p->player, volume);
+}
+
+//
+//
+//
+
+/**
+ * @brief Parse a signed decimal latency offset in milliseconds.
+ *
+ * @param text The text to parse.
+ * @param out Receives the parsed value on success.
+ *
+ * @return True when @p text is a finite number in the UI range.
+ */
+static b32 player_parse_latency(const cstr *text, f32 *out) {
+  if (!text || text[0] == '\0')
+    return false;
+
+  cstr *end = null;
+  f32 value = strtof(text, &end);
+  if (end == text || *end != '\0' || !isfinite(value))
+    return false;
+  if (value < -PLAYER_LATENCY_MAX_MS || value > PLAYER_LATENCY_MAX_MS)
+    return false;
+
+  *out = value;
+  return true;
+}
+
+//
+//
+//
+
+/**
+ * @brief Check whether the latency text field owns the keyboard.
+ *
+ * @param p The player state.
+ *
+ * @return True while the latency input is being edited.
+ */
+static b32 player_latency_input_editing(const example_player_t *p) {
+  if (!p->cheese || !p->latency_input)
+    return false;
+
+  u64 id = cheese_semantics_peek_id(
+      p->cheese, (cheese_semantics_t){.key = "player-latency-input"},
+      CHEESE_ROLE_TEXT_INPUT);
+
+  return cheese_edit_id(p->cheese) == id;
+}
+
+//
+//
+//
+
+/**
+ * @brief Write a millisecond latency value into the text field state.
+ *
+ * @param p The player state.
+ * @param ms The offset in milliseconds.
+ */
+static void player_sync_latency_input(example_player_t *p, f32 ms) {
+  if (!p->latency_input)
+    return;
+
+  cstr buf[24];
+  snprintf(buf, sizeof buf, "%.1f", ms);
+  cheese_state_set_str(p->latency_input, buf);
+}
+
+//
+//
+//
+
+/**
+ * @brief Store and apply the manual latency offset to the live player.
+ * @details The value is kept in milliseconds so a track at a different output
+ * sample rate keeps the same offset, and converted to output frames for ham.
+ *
+ * @param p The player state.
+ * @param ms Signed offset in milliseconds, clamped to the UI range.
+ */
+static void player_set_latency(example_player_t *p, f32 ms) {
+  ms = htils_min(PLAYER_LATENCY_MAX_MS, htils_max(-PLAYER_LATENCY_MAX_MS, ms));
+
+  cheese_state_set_f32(p->latency_offset, ms);
+  if (!player_latency_input_editing(p))
+    player_sync_latency_input(p, ms);
+
+  if (p->player && p->output_rate > 0)
+    (void)ham_player_set_latency_offset(
+        p->player, (i32)lroundf(ms * (f32)p->output_rate / 1000.0f));
+}
+
+//
+//
+//
+
+/**
+ * @brief Cancel measured latency while automatic adjustment is enabled.
+ * @details Leaves the offset unchanged while the signed residual stays inside
+ * the 0.1 ms jitter band, and ignores zero measurements while playing.
+ *
+ * @param p The player state.
+ * @param status Fresh player snapshot for the current frame.
+ */
+static void player_auto_latency(example_player_t *p,
+                                const ham_player_status_t *status) {
+  if (!p->latency_auto || !cheese_state_get_b32(p->latency_auto) ||
+      p->output_rate == 0 || status->state != HAM_PLAYER_PLAYING)
+    return;
+
+  f32 rate = (f32)p->output_rate;
+  f32 measured_ms =
+      (f32)status->output_measured_latency_frames * 1000.0f / rate;
+  f32 offset_ms = (f32)status->output_latency_offset_frames * 1000.0f / rate;
+  if (measured_ms <= 0.0f ||
+      fabsf(measured_ms + offset_ms) <= PLAYER_LATENCY_AUTO_EPS_MS)
+    return;
+
+  f32 target = htils_min(PLAYER_LATENCY_MAX_MS,
+                         htils_max(-PLAYER_LATENCY_MAX_MS, -measured_ms));
+  if (fabsf(target - offset_ms) <= 0.001f)
+    return;
+  player_set_latency(p, target);
 }
 
 //
@@ -478,14 +739,51 @@ static b32 player_ensure_open(example_player_t *p, u32 track) {
       return true;
   }
 
+  u32 out_rate = p->tracks[track].sample_rate;
+  u32 out_channels = p->tracks[track].channels;
+  if (out_rate == 0 || out_channels == 0) {
+    p->error = "track has invalid audio format";
+    return false;
+  }
+
+  if (p->player &&
+      (p->output_rate != out_rate || p->output_channels != out_channels)) {
+    ham_player_destroy(p->player);
+    p->player = null;
+    p->has_opened = false;
+    p->opened_track = 0;
+    p->output_rate = 0;
+    p->output_channels = 0;
+    p->status = (ham_player_status_t){0};
+    p->next_queued = false;
+    p->last_position = 0;
+  }
+
   ham_error_t err = {0};
   if (!p->player) {
-    ham_player_config_t cfg = {.format = {48000, 2}};
+    u32 crossfade_frames = 0;
+    ham_processing_config_t processing =
+        player_processing_config(p, out_rate, &crossfade_frames);
+    ham_player_config_t cfg = {
+        .format = {out_rate, out_channels},
+        .tap_frames = PLAYER_TAP_FRAMES,
+        .processing = processing,
+        .crossfade_frames = crossfade_frames,
+        .app_name = player_output_value(p->output_app),
+        .stream_name = player_output_value(p->output_stream),
+        .target = player_output_target(p),
+    };
+
     if (!ham_player_create(&p->player, p->persistent, &cfg, &err)) {
       p->error = err.message ? err.message : "could not open output";
       cheese_log_warning("ham: %s", p->error);
       return false;
     }
+
+    p->output_rate = out_rate;
+    p->output_channels = out_channels;
+    player_set_volume(p, cheese_state_get_f32(p->volume));
+    player_set_latency(p, cheese_state_get_f32(p->latency_offset));
   }
 
   ham_source_t source;
@@ -506,6 +804,8 @@ static b32 player_ensure_open(example_player_t *p, u32 track) {
   p->opened_track = track;
   p->has_opened = true;
   p->ended_handled = false;
+  p->next_queued = false;
+  p->last_position = 0;
   p->error = null;
   return true;
 }
@@ -526,6 +826,7 @@ static b32 player_start_track(example_player_t *p, u32 track) {
   if (!player_ensure_open(p, track))
     return false;
 
+  player_queue_next(p);
   ham_error_t err = {0};
   if (!ham_player_play(p->player, &err)) {
     p->error = err.message ? err.message : "could not start playback";
@@ -535,6 +836,119 @@ static b32 player_start_track(example_player_t *p, u32 track) {
 
   p->error = null;
   return true;
+}
+
+//
+//
+//
+
+/**
+ * @brief Apply the output name and target fields to the player.
+ * @details Saves the values when no player exists yet so the first create uses
+ * them; otherwise calls @ref ham_player_switch_output while playback may be
+ * running and records the result for the output panel.
+ *
+ * @param p The player state.
+ */
+static void player_output_apply(example_player_t *p) {
+  const cstr *app = player_output_value(p->output_app);
+  const cstr *stream = player_output_value(p->output_stream);
+  const cstr *target = player_output_target(p);
+
+  if (!p->player) {
+    snprintf(p->output_message, sizeof(p->output_message),
+             "Saved for player creation.");
+    p->output_message_error = false;
+    return;
+  }
+
+  ham_error_t err = {0};
+  if (ham_player_switch_output(p->player, app, stream, target, &err)) {
+    snprintf(p->output_message, sizeof(p->output_message),
+             "Applied: app=%s stream=%s target=%s", app ? app : "(default)",
+             stream ? stream : "(default)", target ? target : "(none)");
+    p->output_message_error = false;
+  } else {
+    snprintf(p->output_message, sizeof(p->output_message), "Failed: %s",
+             err.message ? err.message : "output switch failed");
+    p->output_message_error = true;
+  }
+}
+
+//
+//
+//
+
+/**
+ * @brief Recreate the player to apply create-time processing settings.
+ * @details Preserves the open track, playback position, and playing state;
+ * with no player yet the values are kept for first creation.
+ *
+ * @param p The player state.
+ */
+static void player_processing_apply(example_player_t *p) {
+  if (!p->player) {
+    snprintf(p->processing_message, sizeof(p->processing_message),
+             "Saved for player creation.");
+    p->processing_message_error = false;
+    return;
+  }
+
+  ham_player_status_t before = {0};
+  b32 had = p->has_opened;
+  u32 track = p->opened_track;
+  if (had)
+    (void)ham_player_state(p->player, &before);
+
+  ham_player_destroy(p->player);
+  p->player = null;
+  p->has_opened = false;
+  p->opened_track = 0;
+  p->output_rate = 0;
+  p->output_channels = 0;
+  p->status = (ham_player_status_t){0};
+  p->next_queued = false;
+  p->last_position = 0;
+  p->seek_frame_valid = false;
+  p->ended_handled = false;
+
+  if (!had) {
+    snprintf(p->processing_message, sizeof(p->processing_message),
+             "Saved for player creation.");
+    p->processing_message_error = false;
+    return;
+  }
+
+  if (!player_ensure_open(p, track)) {
+    snprintf(p->processing_message, sizeof(p->processing_message), "Failed: %s",
+             p->error ? p->error : "could not reopen track");
+    p->processing_message_error = true;
+    return;
+  }
+
+  player_queue_next(p);
+  if (before.position_frames > 0 && before.sample_rate > 0 &&
+      before.sample_rate == p->tracks[track].sample_rate) {
+    ham_error_t err = {0};
+    if (ham_player_seek(p->player, before.position_frames, &err))
+      p->last_position = before.position_frames;
+  }
+
+  if (before.state == HAM_PLAYER_PLAYING) {
+    ham_error_t err = {0};
+    if (!ham_player_play(p->player, &err)) {
+      snprintf(p->processing_message, sizeof(p->processing_message),
+               "Failed: %s", err.message ? err.message : "could not restart");
+      p->processing_message_error = true;
+      return;
+    }
+
+    cheese_state_set_b32(p->playing, true);
+  }
+
+  snprintf(p->processing_message, sizeof(p->processing_message),
+           "Applied; track reloaded at current position.");
+  p->processing_message_error = false;
 }
 
 //
@@ -571,6 +985,7 @@ static b32 player_seek_seconds(example_player_t *p, f64 seconds) {
 
   p->seek_frame = frame;
   p->seek_frame_valid = true;
+  p->last_position = frame;
   p->ended_handled = false;
   p->error = null;
   return true;
@@ -649,6 +1064,7 @@ static void player_stop(example_player_t *p) {
       cheese_log_warning("ham: %s", p->error);
     } else {
       p->ended_handled = false;
+      p->last_position = 0;
       p->error = null;
     }
   }
@@ -675,6 +1091,10 @@ static void player_track_changed(cheese_state_t *state, void *userdata) {
   (void)state;
 
   cheese_state_set_f64(p->position, 0.0);
+  if (p->suppress_track_restart)
+    return;
+
+  p->last_position = 0;
   u32 track = cheese_state_get_u32(p->track);
   cheese_state_set_b32(p->playing, player_start_track(p, track));
 }
@@ -821,6 +1241,16 @@ static void player_styles_update(cheese_t *cheese, example_player_t *p,
   cheese_table_set_resize_grab(cheese, &styles->queue_head, 5.0f);
   cheese_table_set_min_width(cheese, &styles->queue_head, 52.0f);
   cheese_style_class_register(cheese, "player-queue-head", styles->queue_head);
+
+  styles->output_field = (cheese_style_t){
+      .bg_color = pal->surface_variant,
+      .text_color = pal->on_surface,
+      .corner_radius = cheese_style_radii_uniform(pal->radius_sm),
+      .font_size = 15.0f,
+  };
+  cheese_dropdown_set_panel_max_height(cheese, &styles->output_field, 200.0f);
+  cheese_style_class_register(cheese, PLAYER_OUTPUT_CLASS,
+                              styles->output_field);
 
   cheese_style_class_register(cheese, "player-tip", styles->tip);
   cheese_style_class_register(cheese, "player-scrim", styles->scrim);
@@ -1090,6 +1520,83 @@ static void player_seek(cheese_t *cheese, example_player_t *p,
 //
 
 /**
+ * @brief Draw the volume slider and apply any change.
+ * @details Matches the seek bar's thin track and ring knob, with a full row
+ * hit box for dragging and arrow-key support when focused.
+ *
+ * @param cheese The frame's cheese context.
+ * @param p The player state.
+ * @param pal The active palette.
+ * @param x,y Top-left corner of the volume row.
+ * @param w The row's width.
+ */
+static void player_volume(cheese_t *cheese, example_player_t *p,
+                          const cheese_theme_t *pal, f32 x, f32 y, f32 w) {
+  f32 volume = cheese_state_get_f32(p->volume);
+  cstr label[32];
+  snprintf(label, sizeof label, "Volume %u%%", (u32)(volume * 100.0f + 0.5f));
+  string_slice label_view = HTILS_STR_SLICE(label);
+  f32 label_w = 96.0f;
+  f32 slider_x = x + label_w;
+  f32 slider_w = w - label_w;
+
+  cheese_draw_text_box(cheese, &p->styles.small, x, y, label_w, 22.0f,
+                       &label_view, p->font, pal->on_surface_variant,
+                       CHEESE_ALIGN_START, CHEESE_ALIGN_CENTER);
+
+  cheese_widget_t scope = {0};
+  cheese_widget_begin(
+      cheese, (cheese_semantics_t){.key = "player-volume", .name = "Volume"},
+      CHEESE_ROLE_SLIDER, slider_x, y, slider_w, 22.0f, &scope);
+
+  b32 editing = cheese_edit_id(cheese) && cheese_edit_id(cheese) == scope.id;
+  if (scope.hovered && cheese_mouse_pressed(cheese, CHEESE_MOUSE_LEFT)) {
+    cheese_focus_request(cheese, scope.id);
+    cheese_edit_request(cheese, scope.id);
+    editing = true;
+  }
+  if (scope.focused && !editing && cheese_widget_activated(cheese, &scope)) {
+    cheese_edit_request(cheese, scope.id);
+    editing = true;
+  }
+  if (editing && cheese_key_pressed(cheese, CHEESE_KEY_ESCAPE)) {
+    cheese_edit_end(cheese);
+    editing = false;
+  }
+
+  f32 next = cheese_slider_begin(cheese, &scope, cheese_val_state(p->volume),
+                                 0.05f, editing);
+  if (next != volume)
+    player_set_volume(p, next);
+  volume = next;
+
+  cheese_widget_cursor(cheese, &scope, null, CHEESE_CURSOR_POINTER);
+  const cstr *value_str =
+      cheese_semantics_format(cheese, "%d%%", (i32)(volume * 100.0f + 0.5f));
+  cheese_widget_emit(
+      cheese, (cheese_semantics_t){.key = "player-volume", .name = "Volume"},
+      CHEESE_ROLE_SLIDER, null, value_str, 0, &scope);
+
+  f32 cy = y + 11.0f;
+  cheese_push_style(cheese, p->styles.progress);
+  cheese_progress_bar(
+      cheese, null,
+      (cheese_semantics_t){.name = "Volume bar", .role = CHEESE_ROLE_NONE},
+      slider_x, cy - 3.0f, slider_w, 6.0f, cheese_val_f32(volume));
+  cheese_pop_style(cheese);
+
+  f32 kx = slider_x + slider_w * volume;
+  cheese_draw_arc(cheese, kx, cy, 7.0f, 0.0f, PLAYER_TWO_PI, 0.0f,
+                  pal->surface);
+  cheese_draw_arc(cheese, kx, cy, 7.0f, 0.0f, PLAYER_TWO_PI, 2.0f,
+                  pal->primary);
+}
+
+//
+//
+//
+
+/**
  * @brief Draw the lyrics panel from the track's metadata text.
  * @details Splits lyrics on line breaks and draws each line until it would
  * exceed the panel's height. Falls back to the placeholder label when the
@@ -1141,6 +1648,446 @@ static void player_draw_lyrics(cheese_t *cheese, example_player_t *p,
 
     cursor = newline + 1;
   }
+}
+
+//
+//
+//
+
+/**
+ * @brief Draw one small label in the output panel.
+ *
+ * @param cheese The frame's cheese context.
+ * @param p The player state.
+ * @param pal The active theme palette.
+ * @param text Label text.
+ * @param x,y Top-left corner.
+ * @param w Available width.
+ */
+static void player_output_label(cheese_t *cheese, example_player_t *p,
+                                const cheese_theme_t *pal, const cstr *text,
+                                f32 x, f32 y, f32 w) {
+  string_slice view = HTILS_STR_SLICE(text);
+  cheese_draw_text_box(cheese, &p->styles.small, x, y, w, 18.0f, &view, p->font,
+                       pal->on_surface_variant, CHEESE_ALIGN_START,
+                       CHEESE_ALIGN_CENTER);
+}
+
+//
+//
+//
+
+/**
+ * @brief Draw the PipeWire output name and target controls.
+ * @details Fields edit the pending or live output identity; Apply calls
+ * @ref ham_player_switch_output and shows the result or error. Reset clears
+ * the fields to ham defaults.
+ *
+ * @param cheese The frame's cheese context.
+ * @param p The player state.
+ * @param pal The active theme palette.
+ * @param x,y Top-left corner of the panel content.
+ * @param w Panel content width.
+ * @param h Panel content height.
+ */
+static void player_draw_output(cheese_t *cheese, example_player_t *p,
+                               const cheese_theme_t *pal, f32 x, f32 y, f32 w,
+                               f32 h) {
+  (void)h;
+  f32 row_h = 30.0f;
+  f32 gap = 6.0f;
+  f32 cur = y;
+
+  player_output_label(cheese, p, pal, "Latency offset (ms)", x, cur, w);
+  cur += 18.0f;
+  f32 latency_field_w = 84.0f;
+  f32 latency_btn_w = 44.0f;
+  b32 latency_changed = cheese_text_input(
+      cheese, PLAYER_OUTPUT_CLASS,
+      (cheese_semantics_t){.key = "player-latency-input",
+                           .name = "latency offset"},
+      x, cur, latency_field_w, 28.0f, cheese_val_state(p->latency_input),
+      &p->latency_input_state, cheese_val_f32(0.0f), CHEESE_TEXT_INPUT_LINE,
+      p->font);
+  if (latency_changed) {
+    f32 parsed = 0.0f;
+    if (player_parse_latency(cheese_state_get_str(p->latency_input), &parsed)) {
+      cheese_state_set_b32(p->latency_auto, false);
+      player_set_latency(p, parsed);
+    }
+  }
+
+  f32 latency = cheese_state_get_f32(p->latency_offset);
+  f32 step = (cheese_key_mods(cheese) & CHEESE_MOD_SHIFT) ? 5.0f : 1.0f;
+  if (cheese_button(cheese, null,
+                    (cheese_semantics_t){.key = "player-latency-down",
+                                         .name = "decrease latency"},
+                    x + latency_field_w + 6.0f, cur, latency_btn_w, 28.0f,
+                    cheese_val_str("-"), p->font, pal->surface_variant,
+                    pal->outline, pal->on_surface)) {
+    cheese_state_set_b32(p->latency_auto, false);
+    player_set_latency(p, latency - step);
+  }
+
+  if (cheese_button(cheese, null,
+                    (cheese_semantics_t){.key = "player-latency-up",
+                                         .name = "increase latency"},
+                    x + latency_field_w + latency_btn_w + 12.0f, cur,
+                    latency_btn_w, 28.0f, cheese_val_str("+"), p->font,
+                    pal->surface_variant, pal->outline, pal->on_surface)) {
+    cheese_state_set_b32(p->latency_auto, false);
+    player_set_latency(p, latency + step);
+  }
+
+  if (cheese_checkbox(cheese, PLAYER_OUTPUT_CLASS,
+                      (cheese_semantics_t){.key = "player-latency-auto",
+                                           .name = "auto latency"},
+                      x + latency_field_w + latency_btn_w * 2.0f + 22.0f,
+                      cur + 4.0f, cheese_val_state(p->latency_auto),
+                      cheese_val_str("Auto"), p->font))
+    player_auto_latency(p, &p->status);
+  cur += 28.0f + gap;
+
+  if (p->player && p->has_opened) {
+    static const cstr *const state_names[] = {
+        "Stopped", "Playing", "Paused", "Ended", "Error",
+    };
+
+    u32 state_index = (u32)p->status.state;
+    const cstr *state_name =
+        state_index < 5u ? state_names[state_index] : "Unknown";
+
+    cstr status_line[96];
+    snprintf(status_line, sizeof status_line, "State: %s  underruns: %llu",
+             state_name, (unsigned long long)p->status.underruns);
+    player_output_label(cheese, p, pal, status_line, x, cur, w);
+    cur += 16.0f;
+    f64 latency_ms = 0.0;
+    if (p->output_rate > 0) {
+      f64 measured_ms = (f64)p->status.output_measured_latency_frames * 1000.0 /
+                        (f64)p->output_rate;
+      f64 offset_ms = (f64)p->status.output_latency_offset_frames * 1000.0 /
+                      (f64)p->output_rate;
+      latency_ms = measured_ms + offset_ms;
+    }
+
+    snprintf(status_line, sizeof(status_line),
+             "Out %u Hz / %u ch  latency %.1f ms", p->output_rate,
+             p->output_channels, latency_ms);
+    player_output_label(cheese, p, pal, status_line, x, cur, w);
+    cur += 16.0f;
+  } else {
+    player_output_label(cheese, p, pal, "State: no track open", x, cur, w);
+    cur += 16.0f;
+  }
+
+  cur += gap;
+  player_output_label(cheese, p, pal, "PipeWire output", x, cur, w);
+  cur += 24.0f;
+
+  const cstr *labels[2] = {
+      "Application name",
+      "Stream name",
+  };
+
+  cheese_state_t *states[2] = {
+      p->output_app,
+      p->output_stream,
+  };
+
+  cheese_text_input_t *fields[2] = {
+      &p->output_app_state,
+      &p->output_stream_state,
+  };
+
+  const cstr *keys[2] = {
+      "player-output-app",
+      "player-output-stream",
+  };
+
+  for (u32 i = 0; i < 2u; i++) {
+    player_output_label(cheese, p, pal, labels[i], x, cur, w);
+    cur += 18.0f;
+    cheese_text_input(cheese, PLAYER_OUTPUT_CLASS,
+                      (cheese_semantics_t){.key = keys[i], .name = labels[i]},
+                      x, cur, w, row_h, cheese_val_state(states[i]), fields[i],
+                      cheese_val_f32(0.0f), CHEESE_TEXT_INPUT_LINE, p->font);
+    cur += row_h + gap;
+  }
+
+  player_output_label(cheese, p, pal, "Target sink", x, cur, w);
+  cur += 18.0f;
+  const cstr *sink_items[HAM_SINK_MAX + 1u] = {"Default sink"};
+  for (u32 i = 0; i < p->sinks.count && i < HAM_SINK_MAX; i++)
+    sink_items[i + 1u] = p->sinks.items[i].description;
+  cheese_dropdown(cheese, PLAYER_OUTPUT_CLASS,
+                  (cheese_semantics_t){.key = "player-output-target",
+                                       .name = "target sink"},
+                  x, cur, w, row_h, cheese_val_state(p->output_target_index),
+                  sink_items, p->sinks.count + 1u, &p->output_target_popup,
+                  p->font);
+  cur += row_h + gap;
+
+  f32 button_w = 92.0f;
+  b32 apply =
+      cheese_button(cheese, null,
+                    (cheese_semantics_t){.key = "player-output-apply",
+                                         .name = "apply output"},
+                    x, cur, button_w, 32.0f, cheese_val_str("Apply"), p->font,
+                    pal->primary, pal->primary_container, pal->on_primary);
+  b32 reset = cheese_button(
+      cheese, null,
+      (cheese_semantics_t){.key = "player-output-reset",
+                           .name = "reset output"},
+      x + button_w + 8.0f, cur, button_w, 32.0f, cheese_val_str("Reset"),
+      p->font, pal->surface_variant, pal->outline, pal->on_surface);
+  cur += 32.0f + gap;
+
+  if (reset) {
+    cheese_state_set_str(p->output_app, "");
+    cheese_state_set_str(p->output_stream, "");
+    cheese_state_set_i32(p->output_target_index, 0);
+    player_output_apply(p);
+  } else if (apply)
+    player_output_apply(p);
+
+  player_output_label(cheese, p, pal, "Empty names use ham defaults.", x, cur,
+                      w);
+  cur += 16.0f;
+  player_output_label(cheese, p, pal,
+                      "Apply switches live while the output is started.", x,
+                      cur, w);
+  cur += 20.0f;
+
+  if (p->output_message[0] != '\0') {
+    string_slice result = HTILS_STR_SLICE(p->output_message);
+    cheese_draw_text_box(cheese, &p->styles.small, x, cur, w, 36.0f, &result,
+                         p->font,
+                         p->output_message_error ? pal->error : pal->success,
+                         CHEESE_ALIGN_START, CHEESE_ALIGN_START);
+  }
+}
+
+//
+//
+//
+
+/**
+ * @brief Draw create-time processing and cross-fade controls.
+ * @details Sliders edit pending values; Apply recreates the player to apply
+ * pregain, ReplayGain mode, clipping control, and cross-fade length.
+ *
+ * @param cheese The frame's cheese context.
+ * @param p The player state.
+ * @param pal The active theme palette.
+ * @param x,y Top-left corner of the panel content.
+ * @param w Panel content width.
+ * @param h Panel content height.
+ */
+static void player_draw_process(cheese_t *cheese, example_player_t *p,
+                                const cheese_theme_t *pal, f32 x, f32 y, f32 w,
+                                f32 h) {
+  (void)h;
+  f32 gap = 8.0f;
+  f32 cur = y;
+  f32 row_h = 30.0f;
+
+  f32 pregain = f32_clamp(cheese_state_get_f32(p->pregain), 0.0f, 1.0f);
+  f32 db = PLAYER_PREGAIN_MIN_DB +
+           pregain * (PLAYER_PREGAIN_MAX_DB - PLAYER_PREGAIN_MIN_DB);
+  player_output_label(cheese, p, pal, "Pregain", x, cur, w);
+  cstr text[48];
+  snprintf(text, sizeof text, "%+.1f dB", db);
+  string_slice value_view = HTILS_STR_SLICE(text);
+  cheese_draw_text_box(cheese, &p->styles.small, x, cur, w, 18.0f, &value_view,
+                       p->font, pal->on_surface, CHEESE_ALIGN_END,
+                       CHEESE_ALIGN_CENTER);
+  cur += 18.0f;
+  cheese_slider(
+      cheese, PLAYER_OUTPUT_CLASS,
+      (cheese_semantics_t){.key = "player-pregain", .name = "pregain"}, x, cur,
+      w, 24.0f, cheese_val_state(p->pregain));
+  cur += 24.0f + gap;
+
+  player_output_label(cheese, p, pal, "ReplayGain", x, cur, w);
+  cur += 18.0f;
+  static const cstr *const replaygain_items[] = {"Off", "Track", "Album"};
+  cheese_dropdown(cheese, PLAYER_OUTPUT_CLASS,
+                  (cheese_semantics_t){.key = "player-replaygain",
+                                       .name = "ReplayGain mode"},
+                  x, cur, w, row_h, cheese_val_state(p->replaygain),
+                  replaygain_items, 3u, &p->replaygain_popup, p->font);
+  cur += row_h + gap;
+
+  cheese_checkbox(cheese, PLAYER_OUTPUT_CLASS,
+                  (cheese_semantics_t){.key = "player-clipping",
+                                       .name = "prevent clipping"},
+                  x, cur + 4.0f, cheese_val_state(p->prevent_clipping),
+                  cheese_val_str("Prevent clipping"), p->font);
+  cur += 28.0f + gap;
+
+  f32 crossfade = f32_clamp(cheese_state_get_f32(p->crossfade), 0.0f, 1.0f);
+  f32 fade_ms = crossfade * PLAYER_CROSSFADE_MAX_MS;
+  player_output_label(cheese, p, pal, "Cross-fade", x, cur, w);
+  snprintf(text, sizeof text, "%.0f ms", fade_ms);
+  value_view = HTILS_STR_SLICE(text);
+  cheese_draw_text_box(cheese, &p->styles.small, x, cur, w, 18.0f, &value_view,
+                       p->font, pal->on_surface, CHEESE_ALIGN_END,
+                       CHEESE_ALIGN_CENTER);
+  cur += 18.0f;
+  cheese_slider(
+      cheese, PLAYER_OUTPUT_CLASS,
+      (cheese_semantics_t){.key = "player-crossfade", .name = "cross-fade"}, x,
+      cur, w, 24.0f, cheese_val_state(p->crossfade));
+  cur += 24.0f + gap;
+
+  f32 button_w = 108.0f;
+  b32 apply =
+      cheese_button(cheese, null,
+                    (cheese_semantics_t){.key = "player-processing-apply",
+                                         .name = "apply processing"},
+                    x, cur, button_w, 32.0f, cheese_val_str("Apply"), p->font,
+                    pal->primary, pal->primary_container, pal->on_primary);
+  b32 reset = cheese_button(
+      cheese, null,
+      (cheese_semantics_t){.key = "player-processing-reset",
+                           .name = "reset processing"},
+      x + button_w + 8.0f, cur, button_w, 32.0f, cheese_val_str("Reset"),
+      p->font, pal->surface_variant, pal->outline, pal->on_surface);
+  cur += 32.0f + gap;
+  if (reset) {
+    cheese_state_set_f32(p->pregain, 0.5f);
+    cheese_state_set_i32(p->replaygain, 0);
+    cheese_state_set_b32(p->prevent_clipping, false);
+    cheese_state_set_f32(p->crossfade, 0.0f);
+    player_processing_apply(p);
+  } else if (apply)
+    player_processing_apply(p);
+
+  player_output_label(cheese, p, pal,
+                      "Apply restarts the current track with these settings.",
+                      x, cur, w);
+  cur += 20.0f;
+  if (p->processing_message[0] != '\0') {
+    string_slice result = HTILS_STR_SLICE(p->processing_message);
+    cheese_draw_text_box(
+        cheese, &p->styles.small, x, cur, w, 36.0f, &result, p->font,
+        p->processing_message_error ? pal->error : pal->success,
+        CHEESE_ALIGN_START, CHEESE_ALIGN_START);
+  }
+}
+
+//
+//
+//
+
+/**
+ * @brief Draw the output-tap spectrum from the real FFT.
+ * @details Drains the tap ring, mixes to mono, windows, transforms, and maps
+ * logarithmic frequency bands to smoothed bars. Silence decays to zero.
+ *
+ * @param cheese The frame's cheese context.
+ * @param p The player state.
+ * @param pal The active theme palette.
+ * @param x,y Top-left corner of the panel content.
+ * @param w Panel content width.
+ * @param h Panel content height.
+ */
+static void player_draw_scope(cheese_t *cheese, example_player_t *p,
+                              const cheese_theme_t *pal, f32 x, f32 y, f32 w,
+                              f32 h) {
+  f32 cur = y;
+  player_output_label(cheese, p, pal, "Output tap spectrum", x, cur, w);
+  cur += 22.0f;
+  if (!p->player || !p->has_opened || !p->fft || !p->tap_scratch ||
+      p->output_channels == 0 || p->output_rate == 0) {
+    player_output_label(cheese, p, pal, "No active output tap.", x, cur, w);
+    return;
+  }
+
+  u32 channels = p->output_channels;
+  if (channels > HAM_MAX_CHANNELS)
+    channels = HAM_MAX_CHANNELS;
+  ham_error_t err = {0};
+  i32 got =
+      ham_player_tap_read(p->player, p->tap_scratch, PLAYER_FFT_SIZE, &err);
+  u32 frames = got > 0 ? (u32)got : 0u;
+  memset(p->fft_mono, 0, sizeof p->fft_mono);
+  for (u32 i = 0; i < frames; i++) {
+    f32 sum = 0.0f;
+    const f32 *frame = p->tap_scratch + (size_t)i * channels;
+    for (u32 ch = 0; ch < channels; ch++)
+      sum += frame[ch];
+    p->fft_mono[i] = sum / (f32)channels;
+  }
+
+  for (u32 i = 0; i < PLAYER_FFT_SIZE; i++) {
+    f32 window = 0.5f - 0.5f * cosf(PLAYER_TWO_PI * (f32)i /
+                                    (f32)(PLAYER_FFT_SIZE - 1u));
+    p->fft_mono[i] *= window;
+  }
+
+  if (!ham_fft_transform(p->fft, p->fft_bins, p->fft_mono, &err))
+    return;
+
+  f32 rate = (f32)p->output_rate;
+  f32 max_freq = rate * 0.5f;
+  f32 min_freq = 20.0f;
+  if (max_freq < min_freq * 2.0f)
+    max_freq = min_freq * 2.0f;
+  u32 bin_count = PLAYER_FFT_SIZE / 2u + 1u;
+  for (u32 bar = 0; bar < PLAYER_SPECTRUM_BARS; bar++) {
+    f32 lo = min_freq *
+             powf(max_freq / min_freq, (f32)bar / (f32)PLAYER_SPECTRUM_BARS);
+    f32 hi = min_freq * powf(max_freq / min_freq,
+                             (f32)(bar + 1u) / (f32)PLAYER_SPECTRUM_BARS);
+    u32 i0 = (u32)(lo * (f32)PLAYER_FFT_SIZE / rate);
+    if (i0 < 1u)
+      i0 = 1u;
+    u32 i1 = (u32)ceilf(hi * (f32)PLAYER_FFT_SIZE / rate);
+    if (i1 <= i0)
+      i1 = i0 + 1u;
+    if (i1 > bin_count)
+      i1 = bin_count;
+    f32 mag = 0.0f;
+    for (u32 i = i0; i < i1; i++) {
+      f32 re = p->fft_bins[i].re;
+      f32 im = p->fft_bins[i].im;
+      f32 bin_mag = sqrtf(re * re + im * im);
+      if (bin_mag > mag)
+        mag = bin_mag;
+    }
+
+    f32 norm = mag / ((f32)PLAYER_FFT_SIZE * 0.5f);
+    f32 db = 20.0f * log10f(norm + 1e-7f);
+    f32 level = f32_clamp(
+        (db - PLAYER_SPECTRUM_MIN_DB) / -PLAYER_SPECTRUM_MIN_DB, 0.0f, 1.0f);
+    f32 decayed = p->spectrum[bar] * 0.82f;
+    p->spectrum[bar] = level > decayed ? level : decayed;
+  }
+
+  f32 plot_h = htils_max(48.0f, y + h - cur - 22.0f);
+  cheese_draw_rect_solid(cheese, (cheese_corners_t){6.0f, 6.0f, 6.0f, 6.0f}, x,
+                         cur, w, plot_h, pal->surface_variant);
+  f32 pad = 6.0f;
+  f32 graph_w = htils_max(1.0f, w - pad * 2.0f);
+  f32 bar_gap = 2.0f;
+  f32 bar_w =
+      htils_max(1.0f, (graph_w - bar_gap * (PLAYER_SPECTRUM_BARS - 1u)) /
+                          (f32)PLAYER_SPECTRUM_BARS);
+  for (u32 bar = 0; bar < PLAYER_SPECTRUM_BARS; bar++) {
+    f32 bar_h = p->spectrum[bar] * (plot_h - pad * 2.0f);
+    if (bar_h < 1.0f)
+      continue;
+    f32 bx = x + pad + (f32)bar * (bar_w + bar_gap);
+    f32 by = cur + plot_h - pad - bar_h;
+    cheese_draw_rect_solid(cheese, (cheese_corners_t){1.0f, 1.0f, 1.0f, 1.0f},
+                           bx, by, bar_w, bar_h, pal->primary);
+  }
+  cur += plot_h + 8.0f;
+  player_output_label(cheese, p, pal,
+                      "20 Hz to Nyquist  |  real FFT 1024 from output tap", x,
+                      cur, w);
 }
 
 //
@@ -1222,6 +2169,66 @@ static void player_draw_info(cheese_t *cheese, example_player_t *p,
 //
 
 /**
+ * @brief Draw one line of text, truncating with an ellipsis to fit a box.
+ * @details Measures @p text with @p style; when it exceeds @p w, keeps the
+ * longest UTF-8 prefix that fits with a trailing three-dot ellipsis, then
+ * draws the fitted run through @ref cheese_draw_text_box.
+ *
+ * @param cheese The frame's cheese context.
+ * @param style The resolved style.
+ * @param x,y The box's top-left corner.
+ * @param w,h The box's width and height.
+ * @param text The single-line text.
+ * @param font The window font.
+ * @param color The text color, or zero for the style default.
+ * @param align_x The horizontal alignment inside the box.
+ * @param align_y The vertical alignment inside the box.
+ */
+static void player_draw_fitted(cheese_t *cheese, const cheese_style_t *style,
+                               f32 x, f32 y, f32 w, f32 h, const string *text,
+                               cheese_font_t *font, cheese_color_t color,
+                               cheese_alignment_t align_x,
+                               cheese_alignment_t align_y) {
+  if (!text || text->len == 0)
+    return;
+
+  string_slice view = *text;
+  if (w <= 0.0f || cheese_text_measure(cheese, style, font, &view) <= w) {
+    cheese_draw_text_box(cheese, style, x, y, w, h, &view, font, color, align_x,
+                         align_y);
+    return;
+  }
+
+  string_slice dots = HTILS_STR_SLICE("...");
+  f32 dots_w = cheese_text_measure(cheese, style, font, &dots);
+  const cstr *base = (const cstr *)view.base;
+  u32 len = (u32)view.len;
+  u32 best = 0;
+  for (u32 i = 0; i < len;) {
+    u32 next = cheese_utf8_next(base, len, i);
+    string_slice prefix = string_slice_from_cstr((u8 *)base, next);
+    if (cheese_text_measure(cheese, style, font, &prefix) + dots_w > w)
+      break;
+
+    best = next;
+    i = next;
+  }
+
+  u8 *buf = arena_alloc(cheese->frame_arena, u8, (u64)best + dots.len);
+  if (best > 0)
+    memcpy(buf, view.base, best);
+
+  memcpy(buf + best, dots.base, dots.len);
+  view = string_slice_from_cstr(buf, (u64)best + dots.len);
+  cheese_draw_text_box(cheese, style, x, y, w, h, &view, font, color, align_x,
+                       align_y);
+}
+
+//
+//
+//
+
+/**
  * @brief Draw the now-playing detail panel over the dimmed window.
  * @details Opened by clicking the cover. Closes on its button, Escape or a
  * click outside the panel.
@@ -1266,8 +2273,8 @@ static void player_detail_draw(cheese_t *cheese, void *userdata) {
   f32 title_h = cheese_text_line_height(cheese, title, p->font);
   string_slice title_text = HTILS_STR_SLICE(string_to_cstr(t->title));
   cheese_push_clip(cheese, tx, ay, tw, title_h + 6.0f);
-  cheese_draw_text_box(cheese, title, tx, ay, tw, title_h, &title_text, p->font,
-                       pal->on_surface, CHEESE_ALIGN_START, CHEESE_ALIGN_START);
+  player_draw_fitted(cheese, title, tx, ay, tw, title_h, &title_text, p->font,
+                     pal->on_surface, CHEESE_ALIGN_START, CHEESE_ALIGN_START);
   cheese_pop_clip(cheese);
 
   const cheese_style_t *body = &p->styles.detail_body;
@@ -1286,16 +2293,16 @@ static void player_detail_draw(cheese_t *cheese, void *userdata) {
   string_slice line_text = HTILS_STR_SLICE(line);
 
   cheese_push_clip(cheese, tx, ay + title_h + 4.0f, tw, body_h * 2.0f + 4.0f);
-  cheese_draw_text_box(cheese, body, tx, ay + title_h + 4.0f, tw, body_h,
-                       &line_text, p->font, pal->on_surface_variant,
-                       CHEESE_ALIGN_START, CHEESE_ALIGN_START);
+  player_draw_fitted(cheese, body, tx, ay + title_h + 4.0f, tw, body_h,
+                     &line_text, p->font, pal->on_surface_variant,
+                     CHEESE_ALIGN_START, CHEESE_ALIGN_START);
 
   player_time(t->duration, length, sizeof length);
   string_slice length_text = HTILS_STR_SLICE(length);
 
-  cheese_draw_text_box(cheese, body, tx, ay + title_h + 4.0f + body_h, tw,
-                       body_h, &length_text, p->font, pal->on_surface_variant,
-                       CHEESE_ALIGN_START, CHEESE_ALIGN_START);
+  player_draw_fitted(cheese, body, tx, ay + title_h + 4.0f + body_h, tw, body_h,
+                     &length_text, p->font, pal->on_surface_variant,
+                     CHEESE_ALIGN_START, CHEESE_ALIGN_START);
   cheese_pop_clip(cheese);
 
   cstr rate[32];
@@ -1326,36 +2333,34 @@ static void player_detail_draw(cheese_t *cheese, void *userdata) {
   f32 grid_y = ay + art + 20.0f;
   f32 grid_w = pw - 40.0f;
   f32 col_w = (grid_w - 16.0f) * 0.5f;
+  f32 label_w = 100.0f;
+  f32 value_x = 104.0f;
   f32 row_h = 24.0f;
 
   for (u32 i = 0; i < sizeof(labels) / sizeof(labels[0]); i++) {
-    f32 cx = grid_x + (f32)(i % 2) * (col_w * 16.0f);
+    f32 cx = grid_x + (f32)(i % 2) * (col_w + 16.0f);
     f32 ry = grid_y + (f32)(i / 2) * row_h;
 
     string_slice label_view = HTILS_STR_SLICE(labels[i]);
     string_slice value_view = HTILS_STR_SLICE(values[i]);
 
-    cheese_draw_text_box(cheese, &p->styles.small, cx, ry, 74.0f, row_h,
+    cheese_draw_text_box(cheese, &p->styles.small, cx, ry, label_w, row_h,
                          &label_view, p->font, pal->on_surface_variant,
                          CHEESE_ALIGN_START, CHEESE_ALIGN_CENTER);
-    cheese_push_clip(cheese, cx + 78.0f, ry, col_w - 78.0f, row_h);
-    cheese_draw_text_box(cheese, body, cx + 78.0f, ry, col_w - 78.0f, row_h,
-                         &value_view, p->font, pal->on_surface,
-                         CHEESE_ALIGN_START, CHEESE_ALIGN_CENTER);
-    cheese_pop_clip(cheese);
+    player_draw_fitted(cheese, body, cx + value_x, ry, col_w - value_x, row_h,
+                       &value_view, p->font, pal->on_surface,
+                       CHEESE_ALIGN_START, CHEESE_ALIGN_CENTER);
   }
 
-  f32 path_y = grid_y + 3.0f * row_h;
+  f32 path_y = grid_y + 4.0f * row_h;
   string_slice path_label = HTILS_STR_SLICE("Path");
   string_slice path_value = HTILS_STR_SLICE(string_to_cstr(t->path));
-  cheese_draw_text_box(cheese, &p->styles.small, grid_x, path_y, 74.0f, row_h,
+  cheese_draw_text_box(cheese, &p->styles.small, grid_x, path_y, label_w, row_h,
                        &path_label, p->font, pal->on_surface_variant,
                        CHEESE_ALIGN_START, CHEESE_ALIGN_CENTER);
-  cheese_push_clip(cheese, grid_x + 78.0f, path_y, grid_w - 78.0f, row_h);
-  cheese_draw_text_box(cheese, body, grid_x + 78.0f, path_y, grid_w - 78.0f,
-                       row_h, &path_value, p->font, pal->on_surface,
-                       CHEESE_ALIGN_START, CHEESE_ALIGN_CENTER);
-  cheese_pop_clip(cheese);
+  player_draw_fitted(cheese, body, grid_x + value_x, path_y, grid_w - value_x,
+                     row_h, &path_value, p->font, pal->on_surface,
+                     CHEESE_ALIGN_START, CHEESE_ALIGN_CENTER);
 
   const f32 bw = 96.0f;
   const f32 bh = 34.0f;
@@ -1899,8 +2904,50 @@ void player_init(example_player_t *p, cheese_t *cheese, arena_t *persistent,
   p->track = cheese_state_u32(store, "player/track", 0);
   p->position = cheese_state_f64(store, "player/position", 0.0);
   p->playing = cheese_state_b32(store, "player/playing", false);
+  p->volume = cheese_state_f32(store, "player/volume", 1.0f);
+  p->latency_offset = cheese_state_f32(store, "player/latency_ms", 0.0f);
+  p->latency_auto = cheese_state_b32(store, "player/latency/auto", true);
+  p->latency_input = cheese_state_str(store, "player/latency/input", "0.0");
+  player_sync_latency_input(p, cheese_state_get_f32(p->latency_offset));
+  p->pregain = cheese_state_f32(store, "player/pregain", 0.5f);
+  p->replaygain = cheese_state_i32(store, "player/replaygain", 0);
+  p->prevent_clipping = cheese_state_b32(store, "player/clipping", false);
+  p->crossfade = cheese_state_f32(store, "player/crossfade", 0.0f);
   p->queue_scroll = cheese_state_f32(store, "player/queue/scroll", 0.0f);
   p->tab = cheese_state_i32(store, "player/tab", 0);
+  p->output_app = cheese_state_str(store, "player/output/app", "");
+  p->output_stream = cheese_state_str(store, "player/output/stream", "");
+  p->output_target_index = cheese_state_i32(store, "player/output/target", 0);
+  p->output_app_state = (cheese_text_input_t){0};
+  p->output_stream_state = (cheese_text_input_t){0};
+  p->latency_input_state = (cheese_text_input_t){0};
+  p->output_target_popup = (cheese_popup_t){0};
+  p->replaygain_popup = (cheese_popup_t){0};
+  p->output_message[0] = '\0';
+  p->output_message_error = false;
+  p->processing_message[0] = '\0';
+  p->processing_message_error = false;
+  p->status = (ham_player_status_t){0};
+  p->next_queued = false;
+  p->last_position = 0;
+
+  p->tap_scratch =
+      arena_alloc(persistent, f32, (size_t)PLAYER_FFT_SIZE * HAM_MAX_CHANNELS);
+  ham_error_t fft_err = {0};
+  p->fft = null;
+  if (!p->tap_scratch || !ham_fft_create(&p->fft, persistent, HAM_FFT_REAL,
+                                         false, PLAYER_FFT_SIZE, &fft_err))
+    cheese_log_warning("ham: %s", fft_err.message ? fft_err.message
+                                                  : "spectrum setup failed");
+
+  ham_error_t sink_err = {0};
+  p->sinks = (ham_sink_list_t){0};
+  if (!ham_output_query_sinks(persistent, &p->sinks, &sink_err))
+    cheese_log_warning("ham: %s", sink_err.message ? sink_err.message
+                                                   : "sink query failed");
+  i32 target = cheese_state_get_i32(p->output_target_index);
+  if (target < 0 || (u32)target > p->sinks.count)
+    cheese_state_set_i32(p->output_target_index, 0);
 
   cheese_anim_state_init(&p->anims, persistent);
   cheese_anim_marquee_init(&p->marquee, 34.0f, 48.0f);
@@ -1935,6 +2982,41 @@ void player_tick(example_player_t *p, f32 dt) {
   ham_player_status_t status = {0};
   if (!ham_player_state(p->player, &status))
     return;
+
+  p->status = status;
+  if (p->next_queued && status.state == HAM_PLAYER_PLAYING &&
+      p->last_position > (u64)status.sample_rate / 10u &&
+      status.position_frames + (u64)status.sample_rate / 10u <
+          p->last_position) {
+    u32 next = p->next_track;
+    if (next < p->track_count) {
+      p->opened_track = next;
+      p->next_queued = false;
+      p->ended_handled = false;
+      p->suppress_track_restart = true;
+      cheese_state_set_u32(p->track, next);
+      p->suppress_track_restart = false;
+      cheese_state_set_f64(p->position, status.position_seconds);
+      cheese_state_set_b32(p->playing, true);
+      player_queue_next(p);
+    }
+  }
+
+  p->last_position = status.position_frames;
+  cheese_state_set_f32(p->volume, status.volume);
+  if (p->output_rate > 0) {
+    f32 ms = (f32)status.output_latency_offset_frames * 1000.0f /
+             (f32)p->output_rate;
+    cheese_state_set_f32(p->latency_offset, ms);
+    if (!player_latency_input_editing(p)) {
+      f32 field_ms = 0.0f;
+      if (!player_parse_latency(cheese_state_get_str(p->latency_input),
+                                &field_ms) ||
+          fabsf(field_ms - ms) > 0.05f)
+        player_sync_latency_input(p, ms);
+    }
+    player_auto_latency(p, &status);
+  }
 
   u32 track = cheese_state_get_u32(p->track);
   if (track < p->track_count && status.has_duration && status.sample_rate > 0) {
@@ -2120,19 +3202,24 @@ void player_draw(cheese_t *cheese, example_player_t *p) {
                               PLAYER_TRANSPORT, PLAYER_ICON_NEXT, false))
     player_step(p, 1);
 
+  f32 volume_y = transport_y + PLAYER_TRANSPORT + 8.0f;
+  player_volume(cheese, p, pal, left_x, volume_y, PLAYER_COLUMN_W);
+
   f32 right_x = left_x + PLAYER_COLUMN_W + PLAYER_COLUMN_GAP;
   f32 right_w = htils_max(220.0f, win_w - right_x - PLAYER_MARGIN);
 
   f32 panel_y = 56.0f + 52.0f;
   f32 panel_h = htils_max(120.0f, win_h - panel_y - PLAYER_MARGIN);
 
-  static const cstr *const tab_labels[] = {"Queue", "Lyrics", "Info"};
+  static const cstr *const tab_labels[] = {"Queue",  "Lyrics",  "Info",
+                                           "Output", "Process", "Scope"};
   i32 selected = cheese_tab_bar(
       cheese, "player-tabs", (cheese_semantics_t){.name = "Player panels"},
-      right_x, 56.0f, right_w, 40.0f, cheese_val_state(p->tab), tab_labels, 3,
+      right_x, 56.0f, right_w, 40.0f, cheese_val_state(p->tab), tab_labels, 6,
       p->font);
   if (selected != tab)
     cheese_state_set_i32(p->tab, selected);
+
   tab = selected;
   cheese_draw_bg(cheese, &p->styles.surface, right_x, panel_y, right_w, panel_h,
                  p->styles.surface.bg_color, 0, 1.0f);
@@ -2145,12 +3232,21 @@ void player_draw(cheese_t *cheese, example_player_t *p) {
     player_draw_lyrics(cheese, p, pal, right_x + pad * 2.0f,
                        panel_y + pad * 2.0f, right_w - pad * 4.0f,
                        panel_h - pad * 4.0f, track);
-  else
+  else if (tab == 2)
     player_draw_info(cheese, p, pal, right_x + pad * 2.0f, panel_y + pad,
                      right_w - pad * 4.0f, track);
+  else if (tab == 3)
+    player_draw_output(cheese, p, pal, right_x + pad * 2.0f, panel_y + pad,
+                       right_w - pad * 4.0f, panel_h - pad * 2.0f);
+  else if (tab == 4)
+    player_draw_process(cheese, p, pal, right_x + pad * 2.0f, panel_y + pad,
+                        right_w - pad * 4.0f, panel_h - pad * 2.0f);
+  else
+    player_draw_scope(cheese, p, pal, right_x + pad * 2.0f, panel_y + pad,
+                      right_w - pad * 4.0f, panel_h - pad * 2.0f);
 
   if (p->detail.open) {
-    f32 pw = 420.0f;
+    f32 pw = 480.0f;
     f32 ph = 380.0f;
     f32 px = (win_w - pw) * 0.5f;
     f32 py = (win_h - ph) * 0.5f;
@@ -2178,6 +3274,11 @@ void player_destroy(cheese_t *cheese, example_player_t *p) {
   if (p->player) {
     ham_player_destroy(p->player);
     p->player = null;
+  }
+
+  if (p->fft) {
+    ham_fft_close(p->fft);
+    p->fft = null;
   }
 
   if (p->art.id != 0) {

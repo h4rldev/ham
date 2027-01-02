@@ -19,7 +19,6 @@
 
 /**
  * @brief Capture tags, known fields, technical fields, and artwork.
- *
  * @details Internal helper shared by the standalone probe and the decoder. It
  * copies bounded data into @p arena and records omissions through
  * @c out->truncated instead of failing an otherwise valid audio source.
@@ -44,7 +43,6 @@ void ham_metadata_capture(av_format_context_t *ctx, u32 audio_stream,
 
 /**
  * @brief Probe one source's metadata and attached artwork without playback.
- *
  * @details Opens @p source through libavformat, selects its best audio
  * stream, validates its sample rate and channel count, and copies a bounded
  * immutable snapshot into @p arena. It never opens a PCM decoder, prepares
@@ -84,7 +82,6 @@ b32 ham_metadata_probe(arena_t *arena, const ham_source_t *source,
 
 /**
  * @brief Probe a batch of sources into caller-owned results in input order.
- *
  * @details Processes each source independently, so a malformed or unreachable
  * item records a per-item error without failing the rest of the batch. The
  * call is synchronous and safe to run on the caller's worker thread. Every
@@ -121,7 +118,6 @@ b32 ham_metadata_probe_batch(arena_t *arena, const ham_source_t *sources,
 
 /**
  * @brief Look up normalized tag values by header name.
- *
  * @details Canonicalizes @p key with the same lowercase and alias rules used
  * by probing before looking it up in @p metadata's tag map. The returned
  * values array is owned by the snapshot and stays valid as long as the
@@ -147,7 +143,6 @@ const ham_tag_values_t *ham_metadata_tag(const ham_metadata_t *metadata,
 
 /**
  * @brief Merge provider metadata and artwork over a probed snapshot.
- *
  * @details Produces a new snapshot in @p arena without modifying either
  * input. Tag headers merge by normalized header name: each nonempty header
  * in @p provider replaces all values for that same header in @p base, while

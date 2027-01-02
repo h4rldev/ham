@@ -17,7 +17,6 @@
 
 /**
  * @brief Initialize a source over caller-owned memory.
- *
  * @details Clears @p err on entry. The bytes are borrowed, not copied, and
  * must stay valid until the decoder opened on this source is closed. The
  * source owns no resources, so discarding the value after the decoder closes
@@ -44,7 +43,6 @@ b32 ham_source_init_memory(ham_source_t *out, const u8 *bytes, u64 size,
 
 /**
  * @brief Initialize a source over a file system path.
- *
  * @details Clears @p err on entry. The path is borrowed, not copied, and must
  * stay valid until the decoder opened on this source is closed. The file is
  * not opened until @ref ham_decoder_open runs.
@@ -68,7 +66,6 @@ b32 ham_source_init_path(ham_source_t *out, const cstr *path, ham_error_t *err);
 
 /**
  * @brief Initialize a source over an HTTP or HTTPS URL.
- *
  * @details Clears @p err on entry. The URL and optional headers are borrowed,
  * not copied, and must stay valid until the decoder opened on this source is
  * closed. The URL must start with `http://` or `https://` and contain no

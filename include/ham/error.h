@@ -16,7 +16,6 @@
 
 /**
  * @brief Clear an error so it reads as no error.
- *
  * @details Sets @p err's message to null. Passing null does nothing.
  *
  * @pre @p err may be null.
@@ -31,7 +30,6 @@ void ham_error_clear(ham_error_t *err);
 
 /**
  * @brief Set an error to a static ASCII message.
- *
  * @details Does not allocate. If @p err or @p message is null, does nothing.
  * The caller must ensure @p message outlives the error.
  *

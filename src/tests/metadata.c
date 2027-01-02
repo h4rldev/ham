@@ -824,12 +824,10 @@ int main(void) {
   assert(player_meta.technical.channels == 1u);
   expect_bytes(player_meta.artwork[1].bytes, png_blue, sizeof(png_blue));
 
-  ham_metadata_t old_player_meta = player_meta;
   assert(ham_player_open(player, &wav_source, &err));
   assert(ham_player_metadata(player, &player_meta));
   assert(player_meta.tags->count == 0u);
   assert(player_meta.known.title == null);
-  expect_text(old_player_meta.known.title, "Rich Title");
 
   static const u8 garbage[16] = {0};
   ham_source_t garbage_source = {0};

@@ -27,9 +27,25 @@ Shared ham types, limits, and public value structures.
 
   Requested output format for ham_output_open.
 
+- struct ham_sink
+
+  One PipeWire output sink discovered by ham_output_query_sinks.
+
+- struct ham_sink_list
+
+  Arena-owned list of PipeWire output sinks.
+
 - struct ham_output_stats
 
-  Polled snapshot of an output's state and counters.
+  Polled snapshot of an output's state, counters, and latency.
+
+- struct ham_processing_config
+
+  Opt-in processing configuration for ham_player_create.
+
+- struct ham_processing
+
+  Resolved linear processing state.
 
 - struct ham_player_config
 
@@ -75,6 +91,8 @@ Shared ham types, limits, and public value structures.
 
 - \#define HAM_MAX_FRAMES_PER_READ   65536u
 
+- \#define HAM_MAX_CROSSFADE_FRAMES   1048576u
+
 - \#define HAM_CODEC_NAME_MAX   32u
 
 - \#define HAM_CHANNEL_LAYOUT_MAX   32u
@@ -84,6 +102,10 @@ Shared ham types, limits, and public value structures.
 - \#define HAM_SOURCE_URL_MAX   8192u
 
 - \#define HAM_SOURCE_HEADERS_MAX   4096u
+
+- \#define HAM_OUTPUT_NAME_MAX   256u
+
+- \#define HAM_SINK_MAX   64u
 
 - \#define HAM_METADATA_KEY_MAX   128u
 
@@ -125,13 +147,33 @@ Shared ham types, limits, and public value structures.
 
   Requested output format for ham_output_open.
 
+- typedef struct ham_sink ham_sink_t
+
+  One PipeWire output sink discovered by ham_output_query_sinks.
+
+- typedef struct ham_sink_list ham_sink_list_t
+
+  Arena-owned list of PipeWire output sinks.
+
 - typedef struct ham_output_stats ham_output_stats_t
 
-  Polled snapshot of an output's state and counters.
+  Polled snapshot of an output's state, counters, and latency.
 
 - typedef struct ham_output ham_output_t
 
   Opaque PipeWire output handle.
+
+- typedef enum ham_replaygain_mode ham_replaygain_mode_t
+
+  ReplayGain tag selection for ham_processing_resolve.
+
+- typedef struct ham_processing_config ham_processing_config_t
+
+  Opt-in processing configuration for ham_player_create.
+
+- typedef struct ham_processing ham_processing_t
+
+  Resolved linear processing state.
 
 - typedef struct ham_player_config ham_player_config_t
 
@@ -194,6 +236,10 @@ Shared ham types, limits, and public value structures.
 - enum ham_fft_kind { HAM_FFT_COMPLEX , HAM_FFT_REAL }
 
   Transform family for ham_fft_create.
+
+- enum ham_replaygain_mode { HAM_REPLAYGAIN_OFF = 0 , HAM_REPLAYGAIN_TRACK , HAM_REPLAYGAIN_ALBUM }
+
+  ReplayGain tag selection for ham_processing_resolve.
 
 - enum ham_player_state { HAM_PLAYER_STOPPED = 0 , HAM_PLAYER_PLAYING , HAM_PLAYER_PAUSED , HAM_PLAYER_ENDED , HAM_PLAYER_ERROR }
 
@@ -365,6 +411,12 @@ Largest transform length in samples accepted by ham_fft_create.
 
 Largest channel count ham accepts from a stream or device.
 
+### HAM_MAX_CROSSFADE_FRAMES
+
+`#define HAM_MAX_CROSSFADE_FRAMES 1048576u`
+
+Largest cross-fade overlap in output frames accepted by ham_player_create.
+
 ### HAM_MAX_FRAMES_PER_READ
 
 `#define HAM_MAX_FRAMES_PER_READ 65536u`
@@ -406,6 +458,18 @@ Largest number of tag values retained in one metadata snapshot.
 `#define HAM_METADATA_VALUE_MAX 65536u`
 
 Largest single tag value or artwork description in bytes, including the null terminator.
+
+### HAM_OUTPUT_NAME_MAX
+
+`#define HAM_OUTPUT_NAME_MAX 256u`
+
+Largest PipeWire output identity or target string in bytes, including the null terminator.
+
+### HAM_SINK_MAX
+
+`#define HAM_SINK_MAX 64u`
+
+Largest number of PipeWire sinks returned by ham_output_query_sinks.
 
 ### HAM_SOURCE_HEADERS_MAX
 
@@ -517,7 +581,9 @@ Sample rate and channel count are validated against the caps in this header befo
 
 `typedef struct ham_output_stats ham_output_stats_t`
 
-Polled snapshot of an output's state and counters.
+Polled snapshot of an output's state, counters, and latency.
+
+`latency_frames` is the current effective playback latency in output frames: `measured_latency_frames` plus `latency_offset_frames`, clamped to zero. The measured PipeWire estimate is zero while the output is not started or no stream time is available.
 
 ### ham_output_t
 
@@ -541,7 +607,7 @@ Interleaved 32-bit float PCM.
 
 Configuration for ham_player_create.
 
-The output format must be nonzero and within the caps in this header. When `output` is null the player opens and owns a PipeWire output with this format; when non-null the player borrows the caller's open output and pushes to it, leaving device start and stop to the caller.
+The output format must be nonzero and within the caps in this header. When `output` is null the player opens and owns a PipeWire output with this format; when non-null the player borrows the caller's open output and pushes to it, leaving device start and stop to the caller. A nonzero `tap_frames` opens a PCM tap ring on the output in that output format, sized for `tap_frames` frames; zero disables the tap. `processing` is validated at create and resolved against each opened source's metadata; zero disables processing. A nonzero `crossfade_frames` enables opt-in equal-power cross-fade over that many output frames between consecutive tracks queued with ham_player_set_next, bounded by HAM_MAX_CROSSFADE_FRAMES. Cross-fade requires matching native sample rate and channel count between the two tracks; mismatched formats hand off gaplessly without overlap. Zero disables cross-fade and preserves the bit-identical gapless path. Non-null `app_name`, `stream_name`, and `target` values are copied into the player's output before it starts; null fields leave the output defaults (or a borrowed output's settings) alone.
 
 ### ham_player_state_t
 
@@ -555,7 +621,7 @@ Polled playback state.
 
 Polled player snapshot.
 
-`position_frames` and `duration_frames` are in the stream's native sample-rate frames. `position_seconds` is derived from the native sample rate. Underruns come from the output backend and include silence pulled while the output ring was empty.
+`position_frames` and `duration_frames` are in the stream's native sample-rate frames. `position_seconds` is derived from the native sample rate. Underruns come from the output backend and include silence pulled while the output ring was empty. `output_latency_frames` is the effective playback latency of the output in output-format frames, including `output_latency_offset_frames`, and clamped to zero. `output_measured_latency_frames` is the measured PipeWire latency in output-format frames before the manual offset.
 
 ### ham_player_t
 
@@ -564,6 +630,44 @@ Polled player snapshot.
 Opaque player handle.
 
 Allocated by ham_player_create in the caller's arena. The decode thread and output resources are released by ham_player_destroy.
+
+### ham_processing_config_t
+
+`typedef struct ham_processing_config ham_processing_config_t`
+
+Opt-in processing configuration for ham_player_create.
+
+A zero-initialized struct disables all processing. Pregain is a finite dB value in \[-120, 24\]. ReplayGain mode selects track or album metadata gain, falling back to the other mode and then 0 dB. When `prevent_clipping` is true, total gain is capped by the selected peak when present and applied samples are hard-clamped to \[-1, 1\].
+
+### ham_processing_t
+
+`typedef struct ham_processing ham_processing_t`
+
+Resolved linear processing state.
+
+Produced by ham_processing_resolve and applied in pregain then ReplayGain order before player output volume. `replaygain_gain` includes any clipping-prevention cap.
+
+### ham_replaygain_mode_t
+
+`typedef enum ham_replaygain_mode ham_replaygain_mode_t`
+
+ReplayGain tag selection for ham_processing_resolve.
+
+### ham_sink_list_t
+
+`typedef struct ham_sink_list ham_sink_list_t`
+
+Arena-owned list of PipeWire output sinks.
+
+Returned by ham_output_query_sinks, sorted by description then name. `items` is null when `count` is zero.
+
+### ham_sink_t
+
+`typedef struct ham_sink ham_sink_t`
+
+One PipeWire output sink discovered by ham_output_query_sinks.
+
+Both strings are bounded copies owned by the query arena.
 
 ### ham_source_kind_t
 
@@ -657,6 +761,20 @@ Polled playback state.
 | HAM_PLAYER_PAUSED  | Stopped at a retained position.             |
 | HAM_PLAYER_ENDED   | Reached end of stream; seek to resume.      |
 | HAM_PLAYER_ERROR   | Stalled on a decode, seek, or output error. |
+
+### ham_replaygain_mode
+
+`enum ham_replaygain_mode`
+
+ReplayGain tag selection for ham_processing_resolve.
+
+**Enumerator**
+
+| Enumerator | Description |
+|------------|-------------|
+| HAM_REPLAYGAIN_OFF   | Ignore ReplayGain tags.             |
+| HAM_REPLAYGAIN_TRACK | Prefer track gain, then album gain. |
+| HAM_REPLAYGAIN_ALBUM | Prefer album gain, then track gain. |
 
 ### ham_source_kind
 

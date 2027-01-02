@@ -14,6 +14,7 @@
 #include <ham/metadata.h>
 #include <ham/output.h>
 #include <ham/player.h>
+#include <ham/processing.h>
 #include <ham/source.h>
 #include <ham/types.h>
 

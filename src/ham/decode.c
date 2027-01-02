@@ -201,7 +201,6 @@ static void decoder_release(ham_decoder_t *dec) {
 
 /**
  * @brief Report whether VOD adaptive streams can seek through their manifest.
- *
  * @details HLS and DASH VOD demuxers seek by reloading segments even when
  * segment URLs report no byte-range seekability. Live manifests have no known
  * duration and stay non-seekable.
@@ -225,7 +224,6 @@ static b32 decoder_manifest_seekable(const av_format_context_t *ctx) {
 
 /**
  * @brief Decode and convert the next frame into the pending buffer.
- *
  * @details Uses the send/receive API, drains the decoder after demux EOF,
  * converts one decoded frame to interleaved f32 through libswresample, and
  * records the frame's native starting position in @c dec->frame_start.

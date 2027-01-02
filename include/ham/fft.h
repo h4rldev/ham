@@ -18,7 +18,6 @@
 
 /**
  * @brief Create a transform plan for one length, kind, and direction.
- *
  * @details Allocates the opaque plan and any scratch in @p arena and
  * initializes the backend transform internally. A complex plan transforms
  * @p length @ref ham_complex_t values; a real forward plan transforms
@@ -55,7 +54,6 @@ b32 ham_fft_create(ham_fft_t **out, arena_t *arena, ham_fft_kind_t kind,
 
 /**
  * @brief Execute a transform over caller-owned buffers.
- *
  * @details Writes the transform of @p in into @p out without allocating and
  * without modifying @p in. Buffer extents follow the plan: a complex plan
  * takes @p length @ref ham_complex_t values for both @p in and @p out; a real
@@ -89,7 +87,6 @@ b32 ham_fft_transform(ham_fft_t *plan, void *out, const void *in,
 
 /**
  * @brief Close a plan and release its backend transform context.
- *
  * @details Calls the backend cleanup for the transform context created by
  * @ref ham_fft_create. The plan's arena memory is not freed here; releasing
  * @p arena reclaims it. Passing null does nothing.

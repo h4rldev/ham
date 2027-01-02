@@ -4,7 +4,6 @@
 /**
  * @file types.h
  * @brief Shared ham types, limits, and public value structures.
- *
  * @details The types in this header connect ham's three layers. Sources are
  * described by @ref ham_source_t. The constructors
  * @ref ham_source_init_memory, @ref ham_source_init_path, and
@@ -170,6 +169,12 @@
 /** Largest frame count one @ref ham_decoder_read call may request. */
 #define HAM_MAX_FRAMES_PER_READ 65536u
 
+/**
+ * Largest cross-fade overlap in output frames accepted by
+ * @ref ham_player_create.
+ */
+#define HAM_MAX_CROSSFADE_FRAMES 1048576u
+
 /** Size in bytes of a codec name in @ref ham_stream_info_t. */
 #define HAM_CODEC_NAME_MAX 32u
 
@@ -184,6 +189,13 @@
 
 /** Largest custom header string in bytes, including the null terminator. */
 #define HAM_SOURCE_HEADERS_MAX 4096u
+
+/** Largest PipeWire output identity or target string in bytes, including the
+ * null terminator. */
+#define HAM_OUTPUT_NAME_MAX 256u
+
+/** Largest number of PipeWire sinks returned by @ref ham_output_query_sinks. */
+#define HAM_SINK_MAX 64u
 
 /** Largest normalized tag key in bytes, including the null terminator. */
 #define HAM_METADATA_KEY_MAX 128u
@@ -208,7 +220,6 @@
 
 /**
  * @brief Last error message from a ham call.
- *
  * @details The message is a static ASCII string owned by ham and stays valid
  * after the call returns. A null message means no error has been recorded.
  */
@@ -222,7 +233,6 @@ typedef struct ham_error {
 
 /**
  * @brief One complex floating-point value.
- *
  * @details Layout matches a pair of @c f32 values, real then imaginary, and
  * is used by @ref ham_fft_transform for complex inputs, outputs, and real
  * transform bins.
@@ -250,7 +260,6 @@ typedef enum ham_fft_kind {
 
 /**
  * @brief Opaque FFT plan handle.
- *
  * @details Allocated by @ref ham_fft_create from the caller's arena and
  * released by @ref ham_fft_close; the transform context stays private.
  */
@@ -262,7 +271,6 @@ typedef struct ham_fft ham_fft_t;
 
 /**
  * @brief Interleaved 32-bit float PCM.
- *
  * @details @c frames is the per-channel frame count, and @c samples has
  * `frames * channels` values with the channels interleaved.
  */
@@ -297,7 +305,6 @@ typedef struct ham_stream_info {
 
 /**
  * @brief Requested output format for @ref ham_output_open.
- *
  * @details Sample rate and channel count are validated against the caps in
  * this header before a device stream is opened. The device side always
  * negotiates interleaved F32LE; caller PCM is converted to this format.
@@ -312,14 +319,49 @@ typedef struct ham_output_format {
 //
 
 /**
- * @brief Polled snapshot of an output's state and counters.
+ * @brief One PipeWire output sink discovered by @ref ham_output_query_sinks.
+ * @details Both strings are bounded copies owned by the query arena.
+ */
+typedef struct ham_sink {
+  cstr name[HAM_OUTPUT_NAME_MAX]; /**< PipeWire @c node.name target value. */
+  cstr description[HAM_OUTPUT_NAME_MAX]; /**< Human-readable description. */
+} ham_sink_t;
+
+//
+//
+//
+
+/**
+ * @brief Arena-owned list of PipeWire output sinks.
+ * @details Returned by @ref ham_output_query_sinks, sorted by description then
+ * name. @c items is null when @c count is zero.
+ */
+typedef struct ham_sink_list {
+  ham_sink_t *items; /**< Sink entries in sorted order, or null when empty. */
+  u32 count;         /**< Number of entries, at most @ref HAM_SINK_MAX. */
+} ham_sink_list_t;
+
+//
+//
+//
+
+/**
+ * @brief Polled snapshot of an output's state, counters, and latency.
+ * @details @c latency_frames is the current effective playback latency in
+ * output frames: @c measured_latency_frames plus @c latency_offset_frames,
+ * clamped to zero. The measured PipeWire estimate is zero while the output is
+ * not started or no stream time is available.
  */
 typedef struct ham_output_stats {
-  u32 sample_rate;   /**< Output sample rate in Hz. */
-  u32 channels;      /**< Output channel count. */
-  u32 queued_frames; /**< Frames waiting in the ring buffer. */
-  u64 frames_played; /**< Real PCM frames pulled from the ring. */
-  u64 underruns;     /**< Pulls that had to fill silence. */
+  u32 sample_rate;    /**< Output sample rate in Hz. */
+  u32 channels;       /**< Output channel count. */
+  u32 queued_frames;  /**< Frames waiting in the ring buffer. */
+  u64 frames_played;  /**< Real PCM frames pulled from the ring. */
+  u64 underruns;      /**< Pulls that had to fill silence. */
+  u64 latency_frames; /**< Effective playback latency in output frames. */
+  u64 measured_latency_frames; /**< Measured PipeWire latency in output
+                                    frames, before the manual offset. */
+  i32 latency_offset_frames;   /**< Manual latency offset in output frames. */
 } ham_output_stats_t;
 
 //
@@ -328,7 +370,6 @@ typedef struct ham_output_stats {
 
 /**
  * @brief Opaque PipeWire output handle.
- *
  * @details Allocated by @ref ham_output_open from the caller's arena and
  * released by @ref ham_output_close; internal ring and backend state stay
  * private to the output backend.
@@ -340,16 +381,81 @@ typedef struct ham_output ham_output_t;
 //
 
 /**
+ * @brief ReplayGain tag selection for @ref ham_processing_resolve.
+ */
+typedef enum ham_replaygain_mode {
+  HAM_REPLAYGAIN_OFF = 0, /**< Ignore ReplayGain tags. */
+  HAM_REPLAYGAIN_TRACK,   /**< Prefer track gain, then album gain. */
+  HAM_REPLAYGAIN_ALBUM,   /**< Prefer album gain, then track gain. */
+} ham_replaygain_mode_t;
+
+//
+//
+//
+
+/**
+ * @brief Opt-in processing configuration for @ref ham_player_create.
+ * @details A zero-initialized struct disables all processing. Pregain is a
+ * finite dB value in [-120, 24]. ReplayGain mode selects track or album
+ * metadata gain, falling back to the other mode and then 0 dB. When
+ * @c prevent_clipping is true, total gain is capped by the selected peak when
+ * present and applied samples are hard-clamped to [-1, 1].
+ */
+typedef struct ham_processing_config {
+  f32 pregain_db; /**< Constant pregain in dB, zero for unity. */
+  ham_replaygain_mode_t replaygain; /**< ReplayGain mode, or off. */
+  b32 prevent_clipping; /**< True to cap by peak and clamp to [-1, 1]. */
+} ham_processing_config_t;
+
+//
+//
+//
+
+/**
+ * @brief Resolved linear processing state.
+ * @details Produced by @ref ham_processing_resolve and applied in pregain then
+ * ReplayGain order before player output volume. @c replaygain_gain includes
+ * any clipping-prevention cap.
+ */
+typedef struct ham_processing {
+  f32 pregain_gain;     /**< Linear pregain gain. */
+  f32 replaygain_gain;  /**< Linear ReplayGain gain after any peak cap. */
+  b32 prevent_clipping; /**< True to hard-clamp applied samples to [-1, 1]. */
+} ham_processing_t;
+
+//
+//
+//
+
+/**
  * @brief Configuration for @ref ham_player_create.
- *
  * @details The output format must be nonzero and within the caps in this
  * header. When @c output is null the player opens and owns a PipeWire output
  * with this format; when non-null the player borrows the caller's open output
- * and pushes to it, leaving device start and stop to the caller.
+ * and pushes to it, leaving device start and stop to the caller. A nonzero
+ * @c tap_frames opens a PCM tap ring on the output in that output format,
+ * sized for @c tap_frames frames; zero disables the tap. @c processing is
+ * validated at create and resolved against each opened source's metadata;
+ * zero disables processing. A nonzero @c crossfade_frames enables opt-in
+ * equal-power cross-fade over that many output frames between consecutive
+ * tracks queued with @ref ham_player_set_next, bounded by
+ * @ref HAM_MAX_CROSSFADE_FRAMES. Cross-fade requires matching native sample
+ * rate and channel count between the two tracks; mismatched formats hand off
+ * gaplessly without overlap. Zero disables cross-fade and preserves the
+ * bit-identical gapless path. Non-null @c app_name, @c stream_name, and
+ * @c target values are copied into the player's output before it starts; null
+ * fields leave the output defaults (or a borrowed output's settings) alone.
  */
 typedef struct ham_player_config {
   ham_output_format_t format; /**< Requested sample rate and channels. */
   ham_output_t *output;       /**< Optional borrowed output, or null. */
+  u32 tap_frames; /**< Optional tap ring capacity in output frames, or zero. */
+  ham_processing_config_t
+      processing;          /**< Optional processing; zero disables. */
+  u32 crossfade_frames;    /**< Cross-fade overlap in output frames, or zero. */
+  const cstr *app_name;    /**< PipeWire application name, or null. */
+  const cstr *stream_name; /**< PipeWire stream and node name, or null. */
+  const cstr *target;      /**< Target sink node name or serial, or null. */
 } ham_player_config_t;
 
 //
@@ -373,23 +479,31 @@ typedef enum ham_player_state {
 
 /**
  * @brief Polled player snapshot.
- *
  * @details @c position_frames and @c duration_frames are in the stream's
  * native sample-rate frames. @c position_seconds is derived from the native
  * sample rate. Underruns come from the output backend and include silence
- * pulled while the output ring was empty.
+ * pulled while the output ring was empty. @c output_latency_frames is the
+ * effective playback latency of the output in output-format frames, including
+ * @c output_latency_offset_frames, and clamped to zero.
+ * @c output_measured_latency_frames is the measured PipeWire latency in
+ * output-format frames before the manual offset.
  */
 typedef struct ham_player_status {
-  ham_player_state_t state; /**< Current transport state. */
-  u64 position_frames;      /**< Current native position in frames. */
-  f64 position_seconds;     /**< Current position in seconds. */
-  u64 duration_frames;      /**< Native duration in frames when known. */
-  b32 has_duration;         /**< True when @c duration_frames is valid. */
-  u32 sample_rate;          /**< Stream native sample rate in Hz. */
-  u32 channels;             /**< Stream native channel count. */
-  f32 volume;               /**< Current linear volume in [0, 1]. */
-  u64 underruns;            /**< Output underrun count. */
-  ham_error_t error;        /**< Last decode or transport error, or null. */
+  ham_player_state_t state;  /**< Current transport state. */
+  u64 position_frames;       /**< Current native position in frames. */
+  f64 position_seconds;      /**< Current position in seconds. */
+  u64 duration_frames;       /**< Native duration in frames when known. */
+  b32 has_duration;          /**< True when @c duration_frames is valid. */
+  u32 sample_rate;           /**< Stream native sample rate in Hz. */
+  u32 channels;              /**< Stream native channel count. */
+  f32 volume;                /**< Current linear volume in [0, 1]. */
+  u64 underruns;             /**< Output underrun count. */
+  u64 output_latency_frames; /**< Effective output latency in output frames. */
+  u64 output_measured_latency_frames; /**< Measured output latency in output
+                                           frames, before the manual offset. */
+  i32 output_latency_offset_frames;   /**< Manual output latency offset in
+                                           output frames. */
+  ham_error_t error; /**< Last decode or transport error, or null. */
 } ham_player_status_t;
 
 //
@@ -398,7 +512,6 @@ typedef struct ham_player_status {
 
 /**
  * @brief Opaque player handle.
- *
  * @details Allocated by @ref ham_player_create in the caller's arena. The
  * decode thread and output resources are released by @ref ham_player_destroy.
  */
@@ -423,7 +536,6 @@ typedef enum ham_source_kind {
 
 /**
  * @brief One input source description.
- *
  * @details Initialize with @ref ham_source_init_memory,
  * @ref ham_source_init_path, or @ref ham_source_init_url. The referenced
  * bytes, path, URL, or headers are borrowed and must stay valid until the
@@ -453,7 +565,6 @@ typedef struct ham_source {
 
 /**
  * @brief Opaque decoder handle.
- *
  * @details Allocated by @ref ham_decoder_open from the caller's arena and
  * released by @ref ham_decoder_close; the struct fields are private to the
  * decoder backend.
@@ -466,7 +577,6 @@ typedef struct ham_decoder ham_decoder_t;
 
 /**
  * @brief One or more UTF-8 values for a normalized tag header.
- *
  * @details Values are arena-owned and immutable. Multi-value tags keep their
  * source order; the values pointer is null when count is zero.
  */
@@ -481,7 +591,6 @@ typedef struct ham_tag_values {
 
 /**
  * @brief Standard attached-picture types.
- *
  * @details Values follow the ID3v2 and Vorbis picture type numbering.
  */
 typedef enum ham_artwork_type {
@@ -514,7 +623,6 @@ typedef enum ham_artwork_type {
 
 /**
  * @brief One attached or provider-supplied artwork payload.
- *
  * @details Bytes are the original encoded image; ham does not decode or
  * resize them. Entries are arena-owned and immutable, and index is their
  * zero-based order in the metadata snapshot.
@@ -534,7 +642,6 @@ typedef struct ham_metadata_artwork {
 
 /**
  * @brief Normalized known tags derived from the tag map.
- *
  * @details Pointers reference arena-owned strings and arrays in the snapshot.
  * Single-valued fields use the first value of their canonical header; list
  * fields preserve every value of their multi-value header. Numeric and
@@ -604,7 +711,6 @@ typedef struct ham_metadata_technical {
 
 /**
  * @brief Immutable metadata and artwork snapshot for one source.
- *
  * @details @c tags maps normalized lowercase header names to multi-value
  * lists; common aliases such as albumartist and tracknumber are canonicalized
  * in memory without modifying the source. @c known is normalized from the
@@ -627,7 +733,6 @@ typedef struct ham_metadata {
 
 /**
  * @brief One batch probe result.
- *
  * @details On failure @c ok is false, @c error holds the reason, and
  * @c metadata is zeroed. On success @c ok is true and @c metadata is filled.
  */
